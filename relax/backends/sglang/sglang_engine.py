@@ -2068,6 +2068,7 @@ def _compute_genrm_server_args(
         and "mm_feature_transport" not in (args.genrm_engine_config or {})
         and kwargs.get("mm_feature_transport") is None
         and kwargs["nnodes"] == 1
+        and device_utils.is_cuda_available
         and not device_utils.is_rocm
     ):
         kwargs["mm_feature_transport"] = "cuda_ipc"
@@ -2201,6 +2202,7 @@ def _compute_server_args(
         and "mm_feature_transport" not in (sglang_overrides or {})
         and kwargs.get("mm_feature_transport") is None
         and kwargs["nnodes"] == 1
+        and device_utils.is_cuda_available
         and not device_utils.is_rocm
     ):
         kwargs["mm_feature_transport"] = "cuda_ipc"
