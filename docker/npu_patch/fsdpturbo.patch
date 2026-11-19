@@ -1,3 +1,16 @@
+diff --git a/examples/qwen3_8/config.yaml b/examples/qwen3_8/config.yaml
+index a47495e..6f9b154 100644
+--- a/examples/qwen3_8/config.yaml
++++ b/examples/qwen3_8/config.yaml
+@@ -134,7 +134,7 @@ distributed:
+         {}
+       mtp.layers.{*}:
+         {}
+-      mtp.layers.{*}.linear_attn:
++      mtp.layers.{*}.self_attn:
+         {}
+       mtp.layers.{*}.mlp.experts:
+         {}
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
 index 4da0623..87861c4 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
@@ -35,7 +48,7 @@ index 596b9d6..a40ae58 100644
      local_padding_idx = None
      if module.padding_idx is not None:
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 5d34e59..b5108d4 100644
+index 5d34e59..6816d69 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 @@ -355,6 +355,9 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
@@ -125,7 +138,7 @@ index 5d34e59..b5108d4 100644
          # Stash the config-derived head vocab sizes/offsets as plain Python
          # lists: from_pretrained loads the checkpoint's buffer copies, which
          # may reflect a different ngram_vocab_size_base
-@@ -613,6 +629,8 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
+@@ -613,22 +629,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
      def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int):
          super().__init__(config, layer_idx, ple_layer_index)
          self.ple_embedding = Qwen4ExpTextNGramEmbeddingCpu(config, config.ple_embed_dim, layer_idx, ple_layer_index)
@@ -134,7 +147,50 @@ index 5d34e59..b5108d4 100644
  
  
  class Qwen4ExpTextDecoderLayer(HFQwen4ExpTextDecoderLayer):
-@@ -975,6 +993,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+     """Decoder layer assembling the fused attention/GDN, MoE and PLE modules."""
+ 
+-    def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int):
++    def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, is_mtp: bool = False):
+         # Replicates the stock constructor with the fused submodule classes;
+         # the stock parent __init__ would build the full stock stack first.
+         nn.Module.__init__(self)
+-        self.layer_type = config.layer_types[layer_idx]
++        self.layer_type = "full_attention" if is_mtp else config.layer_types[layer_idx]
+         if self.layer_type == "linear_attention":
+             self.linear_attn = Qwen4ExpTextGatedDeltaNet(config, layer_idx)
+         else:
+             self.self_attn = Qwen4ExpTextAttention(config, layer_idx)
+         self.mlp = Qwen4ExpTextSparseMoeBlock(config)
+-        ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
++        ple_layer_index = (
++            config.ple_layer_ids.index(layer_idx + 1)
++            if not is_mtp and layer_idx + 1 in config.ple_layer_ids
++            else None
++        )
+         self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
+         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
+@@ -654,6 +676,19 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
+ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+     """Qwen MTP adapter with flattened CP sharding and local embedding."""
+ 
++    def __init__(self, config, layer_cls, norm_cls, hyper_connection_mixer_cls=None):
++        super().__init__(config, layer_cls, norm_cls, hyper_connection_mixer_cls)
++        hidden = config.hidden_size
++        self.fc_embedding = nn.Linear(hidden, hidden, bias=False)
++        self.fc_hidden = nn.Linear(hidden, hidden, bias=False)
++        del self.fc
++        self.fc = self._fuse_streams
++        self.norm = nn.Identity()
++
++    def _fuse_streams(self, concatenated):
++        inputs_embeds, hidden_states = concatenated.chunk(2, dim=-1)
++        return self.fc_embedding(inputs_embeds) + self.fc_hidden(hidden_states)
++
+     def forward(  # pylint: disable=arguments-differ
+         self,
+         hidden_states: torch.Tensor,
+@@ -975,6 +1010,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  mm_token_type_ids=mm_token_type_ids,
              )
  
@@ -148,7 +204,7 @@ index 5d34e59..b5108d4 100644
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -1275,13 +1300,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1275,13 +1317,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
          """Compute the main LM loss and optional MTP losses from one backbone pass."""
@@ -164,7 +220,7 @@ index 5d34e59..b5108d4 100644
              pixel_values=pixel_values,
              pixel_values_videos=pixel_values_videos,
              image_grid_thw=image_grid_thw,
-@@ -1325,7 +1351,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1325,7 +1368,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          else:
              return result
  
@@ -173,7 +229,7 @@ index 5d34e59..b5108d4 100644
              return result
  
          # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
-@@ -1344,7 +1370,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1344,7 +1387,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          mtp_loss = self._compute_mtp_loss(
              hidden_states,
              input_ids=kwargs.get("input_ids"),
@@ -182,7 +238,7 @@ index 5d34e59..b5108d4 100644
              attention_mask=kwargs.get("attention_mask"),
              position_ids=kwargs.get("position_ids"),
              past_key_values=output.past_key_values,
-@@ -1589,18 +1615,23 @@ def _share_ngram_table(module, group=None) -> None:
+@@ -1589,18 +1632,23 @@ def _share_ngram_table(module, group=None) -> None:
              print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
              shm_path_list = [None]
  
