@@ -1,0 +1,381 @@
+diff --git a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
+index 4da0623..87861c4 100644
+--- a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
++++ b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
+@@ -122,6 +122,7 @@ def vocab_parallelize_modules(
+         print_rank(
+             logger.info,
+             f"[Vocabulary Parallel]: rank={vp_rank}/{vp_size}, local weight shape={local_shape}, "
+-            f"vocab range=[{module._vp_vocab_start_index}, {module._vp_vocab_end_index})",
++            f"vocab range=[{module._vp_vocab_start_index}, {module._vp_vocab_end_index}), "
++            f"weight device={module.weight.device}, local device={module.weight.to_local().device}",
+         )
+     return model
+diff --git a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
+index 596b9d6..a40ae58 100644
+--- a/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
++++ b/fsdp_turbo/distributed/vocab_parallel/vp_dispatcher.py
+@@ -46,6 +46,10 @@ def vocab_parallel_embedding_forward(
+     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
+     vp_rank = 0 if vp_group is None else dist.get_rank(vp_group)
+     local_vocab_size = module.num_embeddings // vp_size
++    local_weight = _local_tensor(module.weight)
++    # DTensor metadata may disagree with the shard device required by collectives.
++    if input_ids.device != local_weight.device:
++        input_ids = input_ids.to(local_weight.device)
+     flat_ids = input_ids.reshape(-1).long()
+     owners = torch.div(flat_ids, local_vocab_size, rounding_mode="floor")
+ 
+@@ -69,7 +73,6 @@ def vocab_parallel_embedding_forward(
+     recv_counts = recv_counts_tensor.cpu().tolist()
+ 
+     received_ids = alltoallv(sorted_local_ids, vp_group, send_counts, recv_counts)
+-    local_weight = _local_tensor(module.weight)
+ 
+     local_padding_idx = None
+     if module.padding_idx is not None:
+diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
+index 5d34e59..b5108d4 100644
+--- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
++++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
+@@ -355,6 +355,9 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+             str(getattr(config, "causal_conv1d_implementation", "eager")).lower().strip()
+         )
+         self.gdn_implementation = str(getattr(config, "gdn_implementation", "eager")).lower().strip()
++        self.gdn_decay_exp_bf16 = getattr(config, "gdn_decay_exp_bf16", False)
++        if not isinstance(self.gdn_decay_exp_bf16, bool):
++            raise ValueError("gdn_decay_exp_bf16 must be a boolean.")
+         self.skip_gdn_recompute = bool(getattr(config, "skip_gdn_recompute", False))
+         # The ascendc+triton combination is not supported here because this
+         # repository has no ascendc GDN operator, so fall back.
+@@ -370,11 +373,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+                 "gdn_implementation='eager' does not support skip_gdn_recompute; "
+                 "use gdn_implementation='triton' or disable skip_gdn_recompute."
+             )
++        # Split depthwise channels to satisfy AscendC tiling limits.
++        conv_dim = 2 * self.key_dim + self.value_dim
++        head_num = 1
++        if self.head_v_dim % 16 == 0 and conv_dim % self.head_v_dim == 0:
++            head_num = conv_dim // self.head_v_dim
++        while conv_dim // head_num > 4096 and conv_dim % (head_num * 2) == 0:
++            head_num *= 2
++        self.conv1d_head_num = head_num
+         print_rank(
+             logger.info,
+             f"Qwen4ExpTextGatedDeltaNet(layer={layer_idx}) "
+             f"conv1d={self.causal_conv1d_implementation} gdn={self.gdn_implementation} "
+-            f"skip_recompute={self.skip_gdn_recompute}",
++            f"skip_recompute={self.skip_gdn_recompute} conv1d_head={self.conv1d_head_num}",
+         )
+         self.norm = Qwen4ExpTextRMSNormGated(
+             self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
+@@ -410,9 +421,10 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+             cu_seqlens = kwargs.get("cu_seq_lens_q").to(torch.int64)
+ 
+         conv_impl = self.causal_conv1d_implementation
++        use_triton_conv = conv_impl in ("triton", "triton_fp32")
+         if use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
+             conv_state = cache_params.layers[self.layer_idx].conv_states[0]
+-            if conv_impl == "triton":
++            if use_triton_conv:
+                 mixed_qkv = _ft_causal_conv1d_update(
+                     mixed_qkv.transpose(1, 2),
+                     conv_state,
+@@ -436,13 +448,15 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+                 )
+                 mixed_qkv = mixed_qkv_t.transpose(1, 2)
+ 
+-            if conv_impl == "triton":
++            if use_triton_conv:
+                 mixed_qkv, _ = _ft_causal_conv1d(
+                     x=mixed_qkv,
+                     weight=self.conv1d.weight.squeeze(1).transpose(-1, -2).contiguous(),
+                     bias=self.conv1d.bias,
+                     activation=self.activation,
+                     cu_seqlens=cu_seqlens,
++                    head_num=self.conv1d_head_num,
++                    prefer_triton=conv_impl == "triton_fp32",
+                 )
+             elif conv_impl == "triton_with_transpose":
+                 # Triton-with-transpose path (no contiguous transpose of weight);
+@@ -453,6 +467,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+                     bias=self.conv1d.bias,
+                     activation=self.activation,
+                     cu_seqlens=cu_seqlens,
++                    head_num=self.conv1d_head_num,
+                 )
+             else:
+                 mixed_qkv = mixed_qkv.transpose(1, 2)
+@@ -485,7 +500,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+             value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
+ 
+         beta = b.sigmoid()
+-        g = -self.A_log.float().exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
++        decay_log = self.A_log.bfloat16() if self.gdn_decay_exp_bf16 else self.A_log.float()
++        g = -decay_log.exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
+         if self.num_v_heads // self.num_k_heads > 1:
+             if conv_impl in ("triton_with_transpose", "ascendc"):
+                 query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=1)
+@@ -593,7 +609,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
+         self._ngram_hf_dir = getattr(config, "_ngram_hf_dir", None)
+         if ple_on_cpu:
+             _save_ngram_dims(self, config)
+-            self.ngram_embedding = nn.Embedding(0, self.ngram_head_dim_per_ngram)
++            self.ngram_embedding = nn.Embedding(0, self.ngram_head_dim_per_ngram, dtype=torch.bfloat16)
+         # Stash the config-derived head vocab sizes/offsets as plain Python
+         # lists: from_pretrained loads the checkpoint's buffer copies, which
+         # may reflect a different ngram_vocab_size_base
+@@ -613,6 +629,8 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
+     def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int):
+         super().__init__(config, layer_idx, ple_layer_index)
+         self.ple_embedding = Qwen4ExpTextNGramEmbeddingCpu(config, config.ple_embed_dim, layer_idx, ple_layer_index)
++        for module in (self.key_proj, self.value_proj, self.conv1d, self.norm_key, self.norm_query, self.norm_conv):
++            module.to(dtype=torch.bfloat16)
+ 
+ 
+ class Qwen4ExpTextDecoderLayer(HFQwen4ExpTextDecoderLayer):
+@@ -975,6 +993,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+                 mm_token_type_ids=mm_token_type_ids,
+             )
+ 
++        if position_ids is None:
++            position_ids = (
++                torch.arange(inputs_embeds.size(1), device=inputs_embeds.device)
++                .unsqueeze(0)
++                .expand(inputs_embeds.size(0), -1)
++            )
++
+         if cp_size > 1:
+             if not any(
+                 getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
+@@ -1275,13 +1300,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+         **kwargs: Unpack[TransformersKwargs],
+     ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
+         """Compute the main LM loss and optional MTP losses from one backbone pass."""
++        mtp_only_labels = bool(kwargs.pop("mtp_only_labels", False))
+         kwargs.update(
+             input_ids=input_ids,
+             attention_mask=attention_mask,
+             position_ids=position_ids,
+             past_key_values=past_key_values,
+             inputs_embeds=inputs_embeds,
+-            labels=labels,
++            labels=None if mtp_only_labels else labels,
+             pixel_values=pixel_values,
+             pixel_values_videos=pixel_values_videos,
+             image_grid_thw=image_grid_thw,
+@@ -1325,7 +1351,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+         else:
+             return result
+ 
+-        if not self.enable_mtp or labels is None:
++        if not self.enable_mtp or labels is None or input_ids is None:
+             return result
+ 
+         # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
+@@ -1344,7 +1370,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+         mtp_loss = self._compute_mtp_loss(
+             hidden_states,
+             input_ids=kwargs.get("input_ids"),
+-            labels=kwargs.get("labels"),
++            labels=labels,
+             attention_mask=kwargs.get("attention_mask"),
+             position_ids=kwargs.get("position_ids"),
+             past_key_values=output.past_key_values,
+@@ -1589,18 +1615,23 @@ def _share_ngram_table(module, group=None) -> None:
+             print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
+             shm_path_list = [None]
+ 
+-    dist.broadcast_object_list(shm_path_list, src=src, group=node_group)
++    # HCCL-only groups require object broadcasts on the accelerator.
++    device = (
++        torch.device(torch.accelerator.current_accelerator().type, torch.accelerator.current_device_index())
++        if _IS_NPU
++        else None
++    )
++    dist.broadcast_object_list(shm_path_list, src=src, group=node_group, device=device)
+     actual_shm_path = shm_path_list[0]
+ 
+     if actual_shm_path is not None:
+         if local_rank != 0:
++            # Preserve source dtype and mmap sharing instead of casting to the empty placeholder.
+             shared_weight = torch.load(actual_shm_path, mmap=True, weights_only=True)
+-            if shared_weight.dtype != weight.dtype:
+-                shared_weight = shared_weight.to(weight.dtype)
+             module.ngram_embedding = nn.Embedding(
+                 rows,
+                 cols,
+-                dtype=weight.dtype,
++                dtype=shared_weight.dtype,
+                 device="cpu",
+                 _weight=shared_weight,
+             )
+diff --git a/fsdp_turbo/ops/causal_conv1d.py b/fsdp_turbo/ops/causal_conv1d.py
+index 486ed5c..14c8f4c 100644
+--- a/fsdp_turbo/ops/causal_conv1d.py
++++ b/fsdp_turbo/ops/causal_conv1d.py
+@@ -32,6 +32,8 @@ def causal_conv1d(
+     output_final_state: bool = False,
+     head_num: int = 1,
+     implementation: str = 'auto',
++    *,
++    prefer_triton: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Apply a causal depthwise convolution with the selected backend."""
+     if implementation not in ('auto', 'eager', 'ascendc'):
+@@ -40,6 +42,8 @@ def causal_conv1d(
+     if implementation == 'ascendc' and device_type != 'npu':
+         raise ValueError('AscendC causal convolution requires NPU tensors.')
+     backend_options = {'implementation': implementation} if device_type == 'npu' else {}
++    if prefer_triton:
++        backend_options['prefer_triton'] = True
+     return dispatch_op(
+         'causal_conv1d',
+         x,
+diff --git a/fsdp_turbo/ops/cuda/gdn.py b/fsdp_turbo/ops/cuda/gdn.py
+index 95670ee..66466b9 100644
+--- a/fsdp_turbo/ops/cuda/gdn.py
++++ b/fsdp_turbo/ops/cuda/gdn.py
+@@ -20,9 +20,11 @@ from fsdp_turbo.ops.registry import register_op
+ @register_op("chunk_gated_delta_rule", "cuda")
+ def chunk_gdn_cuda(*args: object, **kwargs: object) -> tuple[torch.Tensor | None, ...]:
+     """Call FLA chunk GDN through the active FLA backend."""
+-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
++    from fsdp_turbo.ops.fla_compat import drop_unsupported_kwargs, stock_chunk_gated_delta_rule
+ 
+-    return chunk_gated_delta_rule(*args, **kwargs)
++    kernel = stock_chunk_gated_delta_rule()
++    drop_unsupported_kwargs(kernel, kwargs)
++    return kernel(*args, **kwargs)
+ 
+ 
+ @register_op("fused_recurrent_gated_delta_rule", "cuda")
+diff --git a/fsdp_turbo/ops/npu/causal_conv1d.py b/fsdp_turbo/ops/npu/causal_conv1d.py
+index 768437b..966b693 100644
+--- a/fsdp_turbo/ops/npu/causal_conv1d.py
++++ b/fsdp_turbo/ops/npu/causal_conv1d.py
+@@ -62,9 +62,13 @@ print_rank(print, f"[causal_conv1d] backend={_CAUSAL_CONV1D_BACKEND}")
+ 
+ @register_op('causal_conv1d', 'npu')
+ def causal_conv1d_npu(
+-    *args: object, head_num: int = 1, implementation: str = 'auto', **kwargs: object
++    *args: object, head_num: int = 1, implementation: str = 'auto', prefer_triton: bool = False, **kwargs: object
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Run causal convolution with the selected NPU implementation."""
++    if prefer_triton:
++        from fsdp_turbo.ops.triton.causal_conv1d import causal_conv1d_triton
++
++        return causal_conv1d_triton(*args, **kwargs)
+     if implementation == 'ascendc' and _CAUSAL_CONV1D_BACKEND != 'ascendc':
+         raise RuntimeError('AscendC causal convolution requires fla_npu.')
+     if _CAUSAL_CONV1D_BACKEND == 'ascendc':
+diff --git a/fsdp_turbo/ops/npu/gdn.py b/fsdp_turbo/ops/npu/gdn.py
+index 09b8cda..bc59a90 100644
+--- a/fsdp_turbo/ops/npu/gdn.py
++++ b/fsdp_turbo/ops/npu/gdn.py
+@@ -33,15 +33,21 @@ def chunk_gdn_npu(
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Use AscendC with fla_npu and MindSpeed Ops, otherwise delegate to FLA."""
+     if IS_FLA_NPU_AVAILABLE and IS_MINDSPEED_OPS_AVAILABLE:
+-        from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
+-
+-        return chunk_gdn_ascendc(*args, **kwargs)
++        try:
++            from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
++        except ImportError:
++            if implementation == 'ascendc':
++                raise
++        else:
++            return chunk_gdn_ascendc(*args, **kwargs)
+     if implementation == 'ascendc':
+         raise RuntimeError('AscendC GDN requires fla_npu and mindspeed_ops.')
+     log_warning_once(logger, 'AscendC GDN is unavailable; attempting FLA fallback.')
+-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
++    from fsdp_turbo.ops.fla_compat import drop_unsupported_kwargs, stock_chunk_gated_delta_rule
+ 
+-    return chunk_gated_delta_rule(*args, **kwargs)
++    kernel = stock_chunk_gated_delta_rule()
++    drop_unsupported_kwargs(kernel, kwargs)
++    return kernel(*args, **kwargs)
+ 
+ 
+ @register_op('fused_recurrent_gated_delta_rule', 'npu')
+diff --git a/tests/unit_tests/ops/test_gdn.py b/tests/unit_tests/ops/test_gdn.py
+index e40d965..a9fd8b0 100644
+--- a/tests/unit_tests/ops/test_gdn.py
++++ b/tests/unit_tests/ops/test_gdn.py
+@@ -29,6 +29,7 @@ def _npu_gdn_backends(monkeypatch):
+     fla.chunk_gated_delta_rule = Mock(return_value=(torch.zeros(1), None))
+     monkeypatch.setitem(sys.modules, 'fsdp_turbo.ops.npu.chunk_gdn_ascendc', ascendc)
+     monkeypatch.setitem(sys.modules, 'fla.ops.gated_delta_rule', fla)
++    monkeypatch.setitem(sys.modules, 'fla.ops.gated_delta_rule.chunk', fla)
+     return module, ascendc, fla
+ 
+ 
+diff --git a/fsdp_turbo/ops/fla_compat.py b/fsdp_turbo/ops/fla_compat.py
+new file mode 100644
+index 0000000..6c049e8
+--- /dev/null
++++ b/fsdp_turbo/ops/fla_compat.py
+@@ -0,0 +1,61 @@
++# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
++"""Helpers for calling FLA kernels robustly across environments.
++
++mindspeed's megatron_adaptor (imported by e.g. the Relax serve stack when it
++registers the megatron backend) globally replaces
++fla.ops.gated_delta_rule.chunk_gated_delta_rule — the package attribute —
++with its AscendC flash_gated_delta_rule, whose autograd Function
++unconditionally saves q/k/v/g/beta/A for backward and whose signature lacks
++upstream kwargs such as skip_recompute. Importing from the source submodule
++bypasses the attribute patch (the stock chunk kernel honors
++skip_recompute=True by recomputing the chunked recurrent states in
++backward), and dropping unsupported kwargs keeps both the stock FLA and the
++mindspeed-patched entry points working.
++"""
++
++import inspect
++import logging
++from typing import Any, Callable
++
++logger = logging.getLogger(__name__)
++
++_drop_warned = set()
++
++
++def drop_unsupported_kwargs(fn, kwargs):
++    """Drop kwargs the active FLA backend does not accept."""
++    sig = inspect.signature(fn)
++    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
++        return
++    unsupported = sorted(k for k in kwargs if k not in sig.parameters)
++    for k in unsupported:
++        kwargs.pop(k)
++    if unsupported:
++        key = (getattr(fn, "__name__", repr(fn)), tuple(unsupported))
++        if key not in _drop_warned:
++            _drop_warned.add(key)
++            logger.warning(
++                "fla backend %s does not accept kwargs %s; dropping them",
++                key[0],
++                ", ".join(unsupported),
++            )
++
++
++def stock_chunk_gated_delta_rule():
++    """Return the stock FLA chunk GDN kernel, bypassing attribute patches."""
++    from fla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
++
++    return chunk_gated_delta_rule
++
++
++def mindspeed_chunk_gated_delta_rule() -> Callable[..., Any]:
++    """Return the MindSpeed-Ops chunk GDN kernel.
++
++    Megatron 参考后端注册的就是该实现，它与 stock FLA 版本在分块递推上存在
++    1 个 BF16 ulp 级别的舍入差异。该入口仅供显式数值 A/B 使用，不作为默认
++    选择：它不接受 skip_recompute，反传会保存 q/k/v/g/beta/A，激活占用更高；
++    五步对照也显示换成它后整体 loss 更偏离 Megatron 参考。
++    """
++    from mindspeed_ops.api.triton.chunk_gated_delta_rule import chunk_gated_delta_rule
++
++    return chunk_gated_delta_rule
