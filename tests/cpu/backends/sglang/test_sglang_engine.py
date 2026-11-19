@@ -544,7 +544,7 @@ def test_transport_keeps_sglang_auto_policy_on_rocm(request, monkeypatch, engine
 
 
 def _compute_engine_server_args(
-    request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False
+    request, monkeypatch, engine, worker, gpus, engine_gpus, cli, overrides, is_rocm=False, is_cuda=True
 ):
     from relax.backends.sglang.arguments import ServerArgs, add_sglang_arguments
 
@@ -570,6 +570,7 @@ def _compute_engine_server_args(
     module = request.getfixturevalue("sglang_engine_module")
     monkeypatch.setattr(module, "ServerArgs", ServerArgs)
     monkeypatch.setattr(module, "_to_local_gpu_id", lambda gpu: gpu)
+    monkeypatch.setattr(module.device_utils, "is_cuda_available", is_cuda, raising=False)
     # The fixture stubs relax.utils.device, so the flag may not exist yet.
     monkeypatch.setattr(module.device_utils, "is_rocm", is_rocm, raising=False)
     compute = module._compute_genrm_server_args if engine == "genrm" else module._compute_server_args
@@ -619,3 +620,9 @@ def _check_native_transport_validation(monkeypatch, actual, expected):
     else:
         validate_transport(cfg)
         assert cfg.mm_feature_transport == (expected or native_default)
+
+
+@pytest.mark.parametrize("engine", ["policy", "genrm"])
+def test_transport_keeps_auto_policy_without_cuda(request, monkeypatch, engine):
+    actual = _compute_engine_server_args(request, monkeypatch, engine, "regular", 2, 2, [], {}, is_cuda=False)
+    assert actual["mm_feature_transport"] is None
