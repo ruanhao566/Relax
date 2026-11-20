@@ -149,15 +149,50 @@ def _cp_local_mask(mask: torch.Tensor, group, local_positions: int) -> torch.Ten
     return split_tensor_to_group(pad_tensor_to_group(mask, group, dim=0, pad_value=0.0), group, dim=0)
 
 
-def _cp_shard_targets(targets: torch.Tensor, group) -> torch.Tensor:
-    """Right-pad the complete ``[B, T]`` targets to the CP-group size and
-    split."""
+def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> torch.Tensor:
+    """Right-pad the complete ``[B, T]`` targets to the model's CP grid and
+    split.
+
+    ``local_positions`` is the model forward's local shard length. Generic
+    recipes shard the bare ``ceil(T / cp)`` grid, but qwen4_exp's consolidated
+    forward first pads the fused sequence to a ``cp_size * indexer_compress_ratio``
+    multiple, so the target grid must follow the forward's actual local length.
+    Padding is -100, which the token CE ignores.
+    """
     from fsdp_turbo.distributed.context_parallel.batch import (
         pad_tensor_to_group,
         split_tensor_to_group,
     )
 
+    padded_len = local_positions * dist.get_world_size(group)
+    if targets.size(1) < padded_len:
+        targets = torch.nn.functional.pad(targets, (0, padded_len - targets.size(1)), value=-100)
     return split_tensor_to_group(pad_tensor_to_group(targets, group, dim=1, pad_value=-100), group, dim=1)
+
+
+def _cp_expected_local_positions(model: torch.nn.Module, seq_len: int, ulysses_size: int) -> int:
+    """Local sequence positions the model forward returns under Ulysses CP.
+
+    Generic recipes shard the bare ``ceil(seq_len / cp)`` positions. The
+    qwen4_exp consolidated forward pads the fused sequence to a
+    ``cp_size * indexer_compress_ratio`` multiple before sharding (QSA block
+    keys pool per shard), so its local shard covers
+    ``ceil(seq_len / (cp * ratio)) * ratio`` positions.
+    """
+    compress_ratio = 1
+    for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
+        config = getattr(candidate, "config", None)
+        for text_config in (getattr(config, "text_config", None), config):
+            ratio = getattr(text_config, "indexer_compress_ratio", None)
+            if ratio:
+                compress_ratio = int(ratio)
+                break
+        if compress_ratio > 1:
+            break
+    if compress_ratio <= 1:
+        return (seq_len + ulysses_size - 1) // ulysses_size
+    block = ulysses_size * compress_ratio
+    return (seq_len + block - 1) // block * compress_ratio
 
 
 def _forward_token_nll(
@@ -193,11 +228,17 @@ def _forward_token_nll(
         # Build global next-token targets before sharding; -100 ignores padding and the last position.
         targets = torch.full(input_ids.shape, -100, dtype=torch.long, device=input_ids.device)
         targets[:, :-1] = input_ids[:, 1:]
-        targets = _cp_shard_targets(targets, ulysses_group)
+        # Mirror the forward's post-fusion shard grid: qwen4_exp pads the fused
+        # sequence to a cp_size * indexer_compress_ratio multiple before
+        # sharding, so the targets follow the model's local length, not the
+        # bare ceil(T / cp) shard of the raw input length.
+        expected_local = _cp_expected_local_positions(model, input_ids.size(1), ulysses_size)
+        targets = _cp_shard_targets(targets, ulysses_group, expected_local)
         if logits.size(1) != targets.size(1):
             raise ValueError(
                 "Ulysses CP shape mismatch: local logits cover "
-                f"{logits.size(1)} positions but the target shard has {targets.size(1)}. "
+                f"{logits.size(1)} positions but the target shard has {targets.size(1)} "
+                f"(expected {expected_local} for the {input_ids.size(1)}-position fused sequence). "
                 "The model forward must shard the fused sequence post-fusion across "
                 "the ulysses group (qwen4_exp: built into fsdp_turbo's consolidated "
                 "modeling_qwen4_exp forward; other recipes: via module_patches) — "
