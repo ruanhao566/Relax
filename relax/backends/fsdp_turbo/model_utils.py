@@ -149,15 +149,18 @@ def _cp_local_mask(mask: torch.Tensor, group, local_positions: int) -> torch.Ten
     return split_tensor_to_group(pad_tensor_to_group(mask, group, dim=0, pad_value=0.0), group, dim=0)
 
 
-def _cp_shard_targets(targets: torch.Tensor, group) -> torch.Tensor:
-    """Right-pad the complete ``[B, T]`` targets to the CP-group size and
-    split."""
-    from fsdp_turbo.distributed.context_parallel.batch import (
-        pad_tensor_to_group,
-        split_tensor_to_group,
-    )
+def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> torch.Tensor:
+    """Pad global next-token targets to the model's sequence length, then
+    shard."""
+    from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_group
 
-    return split_tensor_to_group(pad_tensor_to_group(targets, group, dim=1, pad_value=-100), group, dim=1)
+    padded_length = local_positions * dist.get_world_size(group)
+    if targets.size(1) > padded_length:
+        raise ValueError(
+            f"CP logits cover {padded_length} global positions, fewer than the {targets.size(1)} target positions."
+        )
+    targets = torch.nn.functional.pad(targets, (0, padded_length - targets.size(1)), value=-100)
+    return split_tensor_to_group(targets, group, dim=1)
 
 
 def _forward_token_nll(
@@ -193,7 +196,7 @@ def _forward_token_nll(
         # Build global next-token targets before sharding; -100 ignores padding and the last position.
         targets = torch.full(input_ids.shape, -100, dtype=torch.long, device=input_ids.device)
         targets[:, :-1] = input_ids[:, 1:]
-        targets = _cp_shard_targets(targets, ulysses_group)
+        targets = _cp_shard_targets(targets, ulysses_group, logits.size(1))
         if logits.size(1) != targets.size(1):
             raise ValueError(
                 "Ulysses CP shape mismatch: local logits cover "

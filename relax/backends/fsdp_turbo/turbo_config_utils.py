@@ -158,6 +158,8 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
                 raise ValueError(f"fsdp_turbo RL currently requires distributed.{field}=1.")
     if getattr(distributed, "kcp_parallel_size", 1) > 1:
         raise ValueError("fsdp_turbo backend does not support KCP in Relax; keep distributed.kcp_parallel_size=1.")
+    # TODO: Support combined CP after aligning data slots, targets/masks, loss
+    # reductions and evaluation deduplication with the complete CP group.
     if getattr(distributed, "kv_allgather_parallel_size", 1) > 1:
         raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
