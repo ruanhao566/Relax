@@ -519,3 +519,30 @@ index 2dc4746..d1318b9 100644
          block_budget: tl.constexpr,
          compress_ratio: tl.constexpr,
          BLOCK_T: tl.constexpr,
+
+diff --git a/fsdp_turbo/modules/gated_delta_net.py b/fsdp_turbo/modules/gated_delta_net.py
+--- a/fsdp_turbo/modules/gated_delta_net.py
++++ b/fsdp_turbo/modules/gated_delta_net.py
+@@ -21,6 +21,8 @@
+ import torch.distributed as dist
+ import torch.nn.functional as F
+ from torch import nn
++
++from fsdp_turbo.ops import get_op
+ 
+ from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_group
+ from fsdp_turbo.distributed.context_parallel.kv_allgather.conv_tail import conv_tail_exchange
+@@ -389,12 +391,7 @@
+                 use_qk_l2norm_in_kernel=True,
+             )
+         else:
+-            chunk_gated_delta_rule = _resolve_gdn_func(self, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule")
+-            if chunk_gated_delta_rule is None:
+-                raise RuntimeError(
+-                    f"Could not resolve chunk_gated_delta_rule for {type(self).__name__}; "
+-                    "no module in its MRO defines 'torch_chunk_gated_delta_rule'."
+-                )
++            chunk_gated_delta_rule = get_op("chunk_gated_delta_rule")
+             core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
+                 query,
+                 key,
