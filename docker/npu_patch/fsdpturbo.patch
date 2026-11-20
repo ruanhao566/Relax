@@ -353,3 +353,34 @@ index 0000000..6c049e8
 +    from mindspeed_ops.api.triton.chunk_gated_delta_rule import chunk_gated_delta_rule
 +
 +    return chunk_gated_delta_rule
+
+
+diff --git a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
+index 2693a37..d1c08e8 100644
+--- a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
++++ b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
+@@ -348,6 +348,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+         kv_group, kv_rank, kv_size = get_kv_allgather_context()
+         cp_group, _cp_rank, cp_size = get_flattened_cp_context()
+         ulysses_size = dist.get_world_size(group)
++        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", False))
+         if cp_size == 1:
+             return original(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
+         if kv_size * ulysses_size != cp_size:
+@@ -359,7 +360,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+         if self.config._attn_implementation != "sdpa":
+             raise ValueError("Qwen4 QSA CP requires SDPA.")
+         batch, local_length, _ = hidden_states.shape
+-        if batch != 1:
++        if batch != 1 and sparse_gather:
+             raise ValueError("Qwen4 QSA CP currently requires batch size 1.")
+         full_length = local_length * cp_size
+         if attention_mask is None or attention_mask.shape != (batch, full_length):
+@@ -377,7 +378,6 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+         chunk_size = getattr(self.config, "qsa_cp_query_chunk_size", 128) or 128
+         if not isinstance(chunk_size, int) or chunk_size <= 0:
+             raise ValueError("qsa_cp_query_chunk_size must be a positive integer.")
+-        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", True))
+         indexer = self.indexer
+         if indexer.index_kv_heads != 1:
+             raise ValueError("Qwen4 QSA CP currently requires one indexer KV head.")
