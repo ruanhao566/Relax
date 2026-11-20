@@ -3925,3 +3925,30 @@ index 0000000000000000000000000000000000000000..8edd96e870d0cb82d0bf4b2eea0cda6f
 +        ;;
 +    *) echo "usage: $0 [serve|smoke|all]"; exit 2 ;;
 +esac
+
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 7165a5ca8c..ebe0cfcc1d 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -732,7 +732,7 @@ async def health_generate(request: Request) -> Response:
+     ):
+         return Response(status_code=200)
+ 
+-    sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
++    sampling_params = {"max_new_tokens": 1, "temperature": 1.0,"top_k":-1,"top_p":1.0}
+     # uuid keeps rids unique across tokenizer workers (a bare time.time() can
+     # collide and crash the shared DetokenizerManager decode_status).
+     rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+@@ -2460,8 +2460,12 @@ def _execute_server_warmup(server_args: ServerArgs):
+ 
+ 
+ def _freeze_gc_after_server_warmup(server_args: ServerArgs):
++    # NT-27c: env-gated skip. gc.freeze holds the uvicorn event loop (and the
++    # upstream /freeze_gc request 504s), which jams engine readiness signalling.
+     # Freeze GC after server warmup so static objects skip future GC gen2 collection.
+     # Use /freeze_gc to freeze scheduler and detokenizer as well.
++    if os.environ.get("SGLANG_SKIP_FREEZE_GC") == "1":
++        return
+     freeze_key = get_serving().admin_api_key or get_serving().api_key
+     freeze_headers = {}
+     if freeze_key:
