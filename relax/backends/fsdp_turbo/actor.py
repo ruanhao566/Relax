@@ -437,8 +437,7 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
             text_cfg.number_of_conv_states = 1
         logger.info(f"[qwen4_exp] PLE layer override: {text_cfg.ple_layer_ids}")
     text_cfg.gdn_implementation = "triton"
-    text_cfg.causal_conv1d_implementation = getattr(turbo_config.model, "gdn_causal_conv1d", "triton")
-    text_cfg.gdn_decay_exp_bf16 = getattr(turbo_config.model, "gdn_decay_exp_bf16", False)
+    text_cfg.causal_conv1d_implementation = "triton"
     text_cfg.qsa_implementation = "triton"
     text_cfg.skip_gdn_recompute = True
     text_cfg.skip_flash_attn_recompute = True

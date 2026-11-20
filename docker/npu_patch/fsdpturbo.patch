@@ -48,20 +48,10 @@ index 596b9d6..a40ae58 100644
      local_padding_idx = None
      if module.padding_idx is not None:
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 5d34e59..6816d69 100644
+index 5d34e59..79443ef 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-@@ -355,6 +355,9 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
-             str(getattr(config, "causal_conv1d_implementation", "eager")).lower().strip()
-         )
-         self.gdn_implementation = str(getattr(config, "gdn_implementation", "eager")).lower().strip()
-+        self.gdn_decay_exp_bf16 = getattr(config, "gdn_decay_exp_bf16", False)
-+        if not isinstance(self.gdn_decay_exp_bf16, bool):
-+            raise ValueError("gdn_decay_exp_bf16 must be a boolean.")
-         self.skip_gdn_recompute = bool(getattr(config, "skip_gdn_recompute", False))
-         # The ascendc+triton combination is not supported here because this
-         # repository has no ascendc GDN operator, so fall back.
-@@ -370,11 +373,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -370,11 +370,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                  "gdn_implementation='eager' does not support skip_gdn_recompute; "
                  "use gdn_implementation='triton' or disable skip_gdn_recompute."
              )
@@ -82,36 +72,15 @@ index 5d34e59..6816d69 100644
          )
          self.norm = Qwen4ExpTextRMSNormGated(
              self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
-@@ -410,9 +421,10 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
-             cu_seqlens = kwargs.get("cu_seq_lens_q").to(torch.int64)
- 
-         conv_impl = self.causal_conv1d_implementation
-+        use_triton_conv = conv_impl in ("triton", "triton_fp32")
-         if use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
-             conv_state = cache_params.layers[self.layer_idx].conv_states[0]
--            if conv_impl == "triton":
-+            if use_triton_conv:
-                 mixed_qkv = _ft_causal_conv1d_update(
-                     mixed_qkv.transpose(1, 2),
-                     conv_state,
-@@ -436,13 +448,15 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
-                 )
-                 mixed_qkv = mixed_qkv_t.transpose(1, 2)
- 
--            if conv_impl == "triton":
-+            if use_triton_conv:
-                 mixed_qkv, _ = _ft_causal_conv1d(
-                     x=mixed_qkv,
-                     weight=self.conv1d.weight.squeeze(1).transpose(-1, -2).contiguous(),
+@@ -443,6 +451,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
 +                    head_num=self.conv1d_head_num,
-+                    prefer_triton=conv_impl == "triton_fp32",
                  )
              elif conv_impl == "triton_with_transpose":
                  # Triton-with-transpose path (no contiguous transpose of weight);
-@@ -453,6 +467,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -453,6 +462,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -119,17 +88,7 @@ index 5d34e59..6816d69 100644
                  )
              else:
                  mixed_qkv = mixed_qkv.transpose(1, 2)
-@@ -485,7 +500,8 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
-             value = value.reshape(batch_size, seq_len, -1, self.head_v_dim)
- 
-         beta = b.sigmoid()
--        g = -self.A_log.float().exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
-+        decay_log = self.A_log.bfloat16() if self.gdn_decay_exp_bf16 else self.A_log.float()
-+        g = -decay_log.exp() * torch.nn.functional.softplus(a.float() + self.dt_bias)
-         if self.num_v_heads // self.num_k_heads > 1:
-             if conv_impl in ("triton_with_transpose", "ascendc"):
-                 query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=1)
-@@ -593,7 +609,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
+@@ -593,7 +603,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
          self._ngram_hf_dir = getattr(config, "_ngram_hf_dir", None)
          if ple_on_cpu:
              _save_ngram_dims(self, config)
@@ -138,7 +97,7 @@ index 5d34e59..6816d69 100644
          # Stash the config-derived head vocab sizes/offsets as plain Python
          # lists: from_pretrained loads the checkpoint's buffer copies, which
          # may reflect a different ngram_vocab_size_base
-@@ -613,22 +629,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
+@@ -613,22 +623,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
      def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int):
          super().__init__(config, layer_idx, ple_layer_index)
          self.ple_embedding = Qwen4ExpTextNGramEmbeddingCpu(config, config.ple_embed_dim, layer_idx, ple_layer_index)
@@ -170,7 +129,7 @@ index 5d34e59..6816d69 100644
          self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
          self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
          self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
-@@ -654,6 +676,19 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
+@@ -654,6 +670,19 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
  class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
      """Qwen MTP adapter with flattened CP sharding and local embedding."""
  
@@ -190,7 +149,7 @@ index 5d34e59..6816d69 100644
      def forward(  # pylint: disable=arguments-differ
          self,
          hidden_states: torch.Tensor,
-@@ -975,6 +1010,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -975,6 +1004,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  mm_token_type_ids=mm_token_type_ids,
              )
  
@@ -204,7 +163,7 @@ index 5d34e59..6816d69 100644
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -1275,13 +1317,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1275,13 +1311,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
          """Compute the main LM loss and optional MTP losses from one backbone pass."""
@@ -220,7 +179,7 @@ index 5d34e59..6816d69 100644
              pixel_values=pixel_values,
              pixel_values_videos=pixel_values_videos,
              image_grid_thw=image_grid_thw,
-@@ -1325,7 +1368,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1325,7 +1362,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          else:
              return result
  
@@ -229,7 +188,7 @@ index 5d34e59..6816d69 100644
              return result
  
          # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
-@@ -1344,7 +1387,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1344,7 +1381,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          mtp_loss = self._compute_mtp_loss(
              hidden_states,
              input_ids=kwargs.get("input_ids"),
@@ -238,7 +197,7 @@ index 5d34e59..6816d69 100644
              attention_mask=kwargs.get("attention_mask"),
              position_ids=kwargs.get("position_ids"),
              past_key_values=output.past_key_values,
-@@ -1589,18 +1632,23 @@ def _share_ngram_table(module, group=None) -> None:
+@@ -1589,18 +1626,23 @@ def _share_ngram_table(module, group=None) -> None:
              print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
              shm_path_list = [None]
  
@@ -266,28 +225,6 @@ index 5d34e59..6816d69 100644
                  device="cpu",
                  _weight=shared_weight,
              )
-diff --git a/fsdp_turbo/ops/causal_conv1d.py b/fsdp_turbo/ops/causal_conv1d.py
-index 486ed5c..14c8f4c 100644
---- a/fsdp_turbo/ops/causal_conv1d.py
-+++ b/fsdp_turbo/ops/causal_conv1d.py
-@@ -32,6 +32,8 @@ def causal_conv1d(
-     output_final_state: bool = False,
-     head_num: int = 1,
-     implementation: str = 'auto',
-+    *,
-+    prefer_triton: bool = False,
- ) -> tuple[torch.Tensor, torch.Tensor | None]:
-     """Apply a causal depthwise convolution with the selected backend."""
-     if implementation not in ('auto', 'eager', 'ascendc'):
-@@ -40,6 +42,8 @@ def causal_conv1d(
-     if implementation == 'ascendc' and device_type != 'npu':
-         raise ValueError('AscendC causal convolution requires NPU tensors.')
-     backend_options = {'implementation': implementation} if device_type == 'npu' else {}
-+    if prefer_triton:
-+        backend_options['prefer_triton'] = True
-     return dispatch_op(
-         'causal_conv1d',
-         x,
 diff --git a/fsdp_turbo/ops/cuda/gdn.py b/fsdp_turbo/ops/cuda/gdn.py
 index 95670ee..66466b9 100644
 --- a/fsdp_turbo/ops/cuda/gdn.py
@@ -306,25 +243,6 @@ index 95670ee..66466b9 100644
  
  
  @register_op("fused_recurrent_gated_delta_rule", "cuda")
-diff --git a/fsdp_turbo/ops/npu/causal_conv1d.py b/fsdp_turbo/ops/npu/causal_conv1d.py
-index 768437b..966b693 100644
---- a/fsdp_turbo/ops/npu/causal_conv1d.py
-+++ b/fsdp_turbo/ops/npu/causal_conv1d.py
-@@ -62,9 +62,13 @@ print_rank(print, f"[causal_conv1d] backend={_CAUSAL_CONV1D_BACKEND}")
- 
- @register_op('causal_conv1d', 'npu')
- def causal_conv1d_npu(
--    *args: object, head_num: int = 1, implementation: str = 'auto', **kwargs: object
-+    *args: object, head_num: int = 1, implementation: str = 'auto', prefer_triton: bool = False, **kwargs: object
- ) -> tuple[torch.Tensor, torch.Tensor | None]:
-     """Run causal convolution with the selected NPU implementation."""
-+    if prefer_triton:
-+        from fsdp_turbo.ops.triton.causal_conv1d import causal_conv1d_triton
-+
-+        return causal_conv1d_triton(*args, **kwargs)
-     if implementation == 'ascendc' and _CAUSAL_CONV1D_BACKEND != 'ascendc':
-         raise RuntimeError('AscendC causal convolution requires fla_npu.')
-     if _CAUSAL_CONV1D_BACKEND == 'ascendc':
 diff --git a/fsdp_turbo/ops/npu/gdn.py b/fsdp_turbo/ops/npu/gdn.py
 index 09b8cda..bc59a90 100644
 --- a/fsdp_turbo/ops/npu/gdn.py
