@@ -110,7 +110,7 @@ distributed:
         {}
       mtp.layers.{*}:
         {}
-      mtp.layers.{*}.linear_attn:
+      mtp.layers.{*}.self_attn:
         {}
       lm_head:
         {}
@@ -152,8 +152,8 @@ distributed:
   cp_plan:
     ulysses_function_patches:
       - target_functions:
-          - transformers.integrations.sdpa_attention.sdpa_attention_forward
-        type: full_attention
+          - transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextAttention.forward
+        type: qsa
       - target_functions:
           - transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextGatedDeltaNet.forward
         type: gated_delta_net
@@ -161,6 +161,8 @@ distributed:
       - target_functions:
           - transformers.loss.loss_utils.ForCausalLMLoss
         type: causal_lm_loss
+    qsa_cp_query_chunk_size: null # QSA query rows per CP attention chunk; null uses the model default.
+    qsa_sparse_gather: false # Whether to gather only QSA-selected K/V tokens across the CP group.
 
   # --- Expert Parallel Plan ---
   ep_plan:
