@@ -1,0 +1,146 @@
+# No-PLE performance candidate: CPU affinity + task queue level 2 + fused MoE.
+relax_performance:
+  # adamw_foreach: null  # null preserves the optimizer default
+  # rmsnormgated_implementation: triton  # native | triton
+  # grouped_rmsnorm_implementation: native  # native | triton; QHC already includes its own norm
+  # qhc_implementation: triton  # native | triton (includes grouped RMSNorm)
+  # gdn_implementation: ascendc  # auto | triton | ascendc; explicit choices never fall back
+  # causal_conv1d_implementation: ascendc  # auto | triton | ascendc
+  # qsa_indexer_implementation: ascendc  # triton | ascendc (LightningIndexerV2)
+  # qsa_id2mask_implementation: triton  # eager | triton; LightningIndexer only
+  # attention_implementation: npu  # native | npu; CP=1
+  # skip_flash_attn_recompute: true  # requires npu attention and recompute=true
+  # skip_gdn_recompute: false
+  # qsa_triton_validate_prefix_mask: true
+  # qsa_triton_query_chunk_size: 0  # 0 preserves the runtime default
+  # linear_loss_chunk_rows: 512  # 0 disables; positive row count enables linear+CE chunks
+  adamw_fused: true  # Torch2.10 CPU fused AdamW with offload; NPU kernel without offload
+
+  # qhc_implementation: "triton"        # eager | triton | ascendc (upstream)
+  # qsa_indexer_implementation: "ascendc" # original baseline implementation
+  # qsa_id2mask_implementation: "triton" # eager | triton (requires ascendc indexer)
+  # rmsnormgated_implementation: "triton" # eager | triton
+  # gdn_implementation: "ascendc"       # eager | triton | ascendc
+  # causal_conv1d_implementation: "ascendc" # eager | triton | triton_with_transpose | ascendc -triton 
+model:
+  model_name_or_path: Qwen3.8-Flash-Next
+  tokenizer_name_or_path: Qwen3.8-Flash-Next
+  torch_dtype: fp32
+  num_hidden_layers: 8
+  ple_layer_ids: []
+  mtp_num_layers: 0
+  mtp_loss_scaling_factor: 0.1
+  
+  # # qhc_implementation: "triton"        # eager | triton | ascendc (upstream)
+  # # qsa_indexer_implementation: "ascendc" # original baseline implementation
+  # # qsa_id2mask_implementation: "triton" # eager | triton (requires ascendc indexer)
+  # # rmsnormgated_implementation: "triton" # eager | triton
+  # # gdn_implementation: "ascendc"       # eager | triton | ascendc
+  # # causal_conv1d_implementation: "triton" # eager | triton | triton_with_transpose | ascendc -triton 
+  # use_fused_gated_rms_norm: false   # compatibility flag; must remain false ？
+  # use_fused_cce: true             # Triton tiled linear CE; requires MTP=0; supports Ulysses CP ？
+  # rmsnorm_implementation: "triton" # torch_npu | triton ？
+  # qsa_implementation: "eager"       # eager | triton | flash_attention_2 | ascendc ？
+  # use_megamoe: true               # true selects MegaMoE; false keeps the configured EP dispatcher ？
+
+optimizer:
+  optimizer_type: AdamW
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_epsilon: 1e-8
+  lr: 1.0e-05
+  warmup_ratio: 0.05
+  lr_scheduler_type: CosineAnnealingLR
+  min_lr: 1.0e-06
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+run:
+  seed: 1234
+  max_steps: -1
+  logging_steps: 1
+  profile:
+    warmup_steps: 0
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 16
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 2
+  expert_parallel_size: 8 # old:16
+  expert_fully_shard_parallel_size: 1
+  expert_data_parallel_size: 1 #  old:1
+  fsdp_plan:
+    ignored_modules:
+    - model.language_model.layers.1.ple.ple_embedding
+    apply_modules:
+      model.visual: {}
+      model.visual.blocks.{*}: {}
+      model.language_model.embed_tokens: {}
+      model.language_model: {}
+      model.language_model.layers.{*}: {}
+      model.language_model.layers.{*}.linear_attn: {}
+      mtp: {}
+      mtp.hyper_connection_mixer: {}
+      mtp.layers.{*}: {}
+      mtp.layers.{*}.self_attn: {}
+      lm_head: {}
+    param_dtype: bf16
+    reduce_dtype: fp32
+    output_dtype: bf16
+    cast_forward_inputs: true
+    cpu_offload: true # old: true (32k: disable, use swap_activation instead)
+    pin_memory: true
+    num_to_forward_prefetch: 2 # old 1
+    num_to_backward_prefetch: 1 # old 1
+    hook_modules:
+    - model.language_model.layers.{*}
+    - mtp.layers.{*}
+    fsdp_implementation: native
+  tp_plan:
+    colwise_parallel:
+    - '*.q_proj'
+    - '*.k_proj'
+    - '*.v_proj'
+    rowwise_parallel:
+    - '*.o_proj'
+    sequence_parallel: []
+  cp_plan:
+    ulysses_function_patches:
+      - target_functions:
+          - transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextAttention.forward
+        type: qsa
+      - target_functions:
+          - transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextGatedDeltaNet.forward
+        type: gated_delta_net
+    loss_function_patches:
+      - target_functions:
+          - transformers.loss.loss_utils.ForCausalLMLoss
+        type: causal_lm_loss
+    qsa_cp_query_chunk_size: null # QSA query rows per CP attention chunk; null uses the model default.
+    qsa_sparse_gather: true # Whether to gather only QSA-selected K/V tokens across the CP group.
+
+  ep_plan:
+    apply_modules:
+    - model.language_model.layers.{*}.mlp.experts
+    - mtp.layers.{*}.mlp.experts
+    dispatcher: chunkmoe # old: all2all -> chunkmoe
+    moe_num_chunks: 2 # new
+    use_fused_ops: false # old: false
+    apply_efsdp_modules:
+    - model.language_model.layers.{*}.mlp.experts
+    - mtp.layers.{*}.mlp.experts
+memory:
+  recompute: true
+  recompute_plan:
+  # - model.visual.blocks.{*}
+  - model.language_model.layers.{*} # old: + model.visual.blocks.{*}
+  chunk_batch: false
+  # chunk_loss: true # new
+  # chunk_loss_size: 512 # new
+  swap_activation: false # old: true
+  swap_activation_plan:
+    apply_modules:
+    - model.language_model.layers.{*}
+    - mtp.layers.{*}
+quantization:
+  quantization_plan: null
