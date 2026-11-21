@@ -1,0 +1,72 @@
+model:
+  torch_dtype: bf16
+  num_hidden_layers: null
+  ple_layer_ids:
+  - 2
+  mtp_num_layers: 1
+  mtp_loss_scaling_factor: 0.2
+optimizer:
+  optimizer_type: AdamW
+  lr: 1.0e-06
+  min_lr: 1.0e-06
+  lr_scheduler_type: CosineAnnealingLR
+  warmup_ratio: 0.0
+  weight_decay: 0.1
+  adam_beta1: 0.9
+  adam_beta2: 0.98
+  adam_epsilon: 1.0e-08
+  clip_grad: 1.0
+run:
+  seed: 42
+  max_steps: -1
+  logging_steps: 1
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 128
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  expert_parallel_size: 64
+  expert_fully_shard_parallel_size: 2
+  expert_data_parallel_size: 1
+  fsdp_plan:
+    apply_modules:
+      model.visual: {}
+      model.visual.blocks.{*}: {}
+      model.language_model.embed_tokens: {}
+      model.language_model: {}
+      model.language_model.layers.{*}: {}
+      model.language_model.layers.{*}.linear_attn: {}
+      lm_head: {}
+      mtp: {}
+      mtp.hyper_connection_mixer: {}
+      mtp.layers.{*}: {}
+      mtp.layers.{*}.self_attn: {}
+    param_dtype: bf16
+    reduce_dtype: fp32
+    output_dtype: bf16
+    cast_forward_inputs: true
+    cpu_offload: false
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    hook_modules:
+    - model.language_model.layers.{*}
+    - mtp.layers.{*}
+    fsdp_implementation: native
+  ep_plan:
+    apply_modules:
+    - model.language_model.layers.{*}.mlp.experts
+    - mtp.layers.{*}.mlp.experts
+    apply_efsdp_modules:
+    - model.language_model.layers.{*}.mlp.experts
+    - mtp.layers.{*}.mlp.experts
+    dispatcher: all2all
+    use_fused_ops: false
+memory:
+  recompute: true
+  recompute_plan:
+  - model.language_model.layers.{*}
+  - mtp.layers.{*}
+  chunk_batch: false
+  swap_activation: false
+quantization:
+  quantization_plan: null
