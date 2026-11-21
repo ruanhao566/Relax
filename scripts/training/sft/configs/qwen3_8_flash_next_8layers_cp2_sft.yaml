@@ -3,8 +3,8 @@ model:
   tokenizer_name_or_path: Qwen3.8-Flash-Next
   torch_dtype: fp32
   num_hidden_layers: 8
-  ple_layer_ids: []
-  mtp_num_layers: 0
+  ple_layer_ids: [2]
+  mtp_num_layers: 1
   mtp_loss_scaling_factor: 0.2
 optimizer:
   optimizer_type: AdamW
@@ -30,7 +30,7 @@ distributed:
   tensor_parallel_size: 1
   ulysses_parallel_size: 2
   expert_parallel_size: 8
-  expert_fully_shard_parallel_size: 1
+  expert_fully_shard_parallel_size: 2
   expert_data_parallel_size: 1
   fsdp_plan:
     apply_modules:
@@ -92,6 +92,7 @@ memory:
   recompute: true
   recompute_plan:
   - model.language_model.layers.{*}
+  - mtp.layers.{*}
   chunk_batch: false
   swap_activation: false
   swap_activation_plan:

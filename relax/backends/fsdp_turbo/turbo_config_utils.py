@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """Parse ``--turbo-config`` and validate the fsdp_turbo backend.
 
+Model, optimizer and parallel-plan settings come from this config; Relax
+CLI optimizer flags do not override them.
+
 The raw YAML path or inline JSON stays serializable in ``args``; the heavy
 ``fsdp_turbo`` dependency is imported lazily in the train actor.
 """
@@ -28,7 +31,7 @@ def load_turbo_config(source: str | None) -> "FSDPTurboConfig":
     if not source:
         raise ValueError(
             "--train-backend fsdp_turbo requires --turbo-config pointing to a FSDPTurbo YAML file, "
-            "e.g. configs/turbo_config/qwen3_5_moe_35b.yaml."
+            "e.g. configs/turbo_config/qwen3_8_flash_next.yaml."
         )
 
     from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, _dict_to_dataclass, load_config_from_yaml
@@ -149,9 +152,25 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
 
     Ulysses CP is SFT-only: Relax feeds whole batches and the model forward
     must shard internally, either natively (``native_cp``) or via
-    ``module_patches``. GRPO, KCP and KV-allgather CP remain unsupported.
+    ``module_patches``. Qwen4 SFT chunked projection also supports Ulysses,
+    with TP=1 and MTP disabled. GRPO, KCP and KV-allgather CP remain
+    unsupported.
     """
     distributed = config.distributed
+    if getattr(config.memory, "chunk_loss", False):
+        if not allow_cp or not native_cp:
+            raise ValueError("Relax chunk loss currently requires Qwen4 Exp SFT.")
+        if any(
+            int(getattr(distributed, field, 1) or 1) != 1
+            for field in (
+                "tensor_parallel_size",
+                "kcp_parallel_size",
+                "kv_allgather_parallel_size",
+            )
+        ):
+            raise ValueError("Relax chunk loss requires TP=1 and supports only Ulysses CP.")
+        if int(getattr(config.model, "mtp_num_layers", 0) or 0):
+            raise ValueError("Relax chunk loss requires MTP disabled.")
     if not allow_cp:
         for field in ("data_parallel_size", "tensor_parallel_size"):
             if int(getattr(distributed, field, 1) or 1) != 1:

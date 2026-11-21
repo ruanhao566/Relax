@@ -1,3 +1,12 @@
+#!/bin/bash
+
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+# Qwen3.8-Flash-Next 32k SFT recipe, 16 NPUs.
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RELAX_DIR="${RELAX_DIR:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
+TRAIN_DATA="${TRAIN_DATA:?Set TRAIN_DATA to the training parquet file}"
+HF_CHECKPOINT="${HF_CHECKPOINT:?Set HF_CHECKPOINT to the model directory}"
 
 ray stop -f
 set -ex
@@ -9,9 +18,10 @@ ulimit -n 65535
 now=$(date "+%Y%m%d-%H%M")
 echo 当前时间:${now}
 
-TURBO_CONFIG="/mnt/share/l30055792/fsdp_relax/Relax1119/configs/turbo_config/share_32k_rh_loss.yaml"
-LOG_PATH="/mnt/share/l30055792/fsdp_relax/logs/turbo/32k_share-turbo-nople-${now}.log"
-export TRITON_CACHE_DIR="/mnt/share/l30055792/fsdp_relax/triton_cache_lyw"
+TURBO_CONFIG="${TURBO_CONFIG:-${SCRIPT_DIR}/configs/share_32k_rh_loss.yaml}"
+LOG_PATH="${LOG_PATH:-${RELAX_DIR}/log/turbo/share_32k_rh_loss-${now}.log}"
+export TRITON_CACHE_DIR="${RELAX_DIR}/.cache/triton-share_32k_rh_loss"
+mkdir -p "$(dirname -- "${LOG_PATH}")"
 
 echo "==============" 2>&1 | tee "${LOG_PATH}"
 cat "$0" 2>&1 | tee -a "${LOG_PATH}"
@@ -50,12 +60,11 @@ mkdir -p "${TRITON_CACHE_DIR}"
 export RELAX_SFT_ROPE_FP32=1
 export RELAX_SFT_ROUTER_FP32=1
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -z "${RAY_ADDRESS:-}" ]; then
     if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
         source "${SCRIPT_DIR}/../../entrypoint/local-npu.sh"
-    else    
+    else
         source "${SCRIPT_DIR}/../../entrypoint/local.sh"
     fi
 fi
@@ -64,19 +73,18 @@ PROJECT_NAME="${PROJECT_NAME:=Relax/sft/qwen3.8}"
 EXP_NAME=qwen3.8-flash-next-sft-fsdp-turbo-npu16-perf-1112
 
 TRAIN_FILES=(
-    "'/mnt/share/l30055792/fsdp_relax/SFT/start/dataset/synth-exp63-seed42/train.parquet'"
+    "'${TRAIN_DATA}'"
 )
 PROMPT_DATA="[$(IFS=,; echo "${TRAIN_FILES[*]}")]"
 
 BACKEND_ARGS=(
    --train-backend fsdp_turbo
-   --turbo-config ${TURBO_CONFIG}
+   --turbo-config "${TURBO_CONFIG}"
    --max-tokens-per-gpu 32768 # 32k
 )
 
 CKPT_ARGS=(
-   --hf-checkpoint /mnt/share/l30055792/models/Qwen3.8-Flash-Next
-#    --save /mnt/share/l30055792/models/Qwen3.8-Flash-Next-save-sft-fsdp-turbo-lyw-share
+   --hf-checkpoint "${HF_CHECKPOINT}"
 #    --save-interval 100000
    # --load ${SAVE_DIR}
    # --num-epoch 1

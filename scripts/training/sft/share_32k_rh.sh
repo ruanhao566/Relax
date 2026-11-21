@@ -1,29 +1,13 @@
 #!/bin/bash
 
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-#
-# Qwen3.8-Flash-Next (qwen4_exp) 12-layer SFT parity run, 16 NPUs.
-#
-# Usage:
-#   bash scripts/training/sft/lz_perf_1112.sh
-#
-# Structure mirrors sft-fsdp-turbo.sh (Relax Ray orchestration). Differences:
-#   - Model: Qwen3.8-Flash-Next — the fsdp_turbo actor detects qwen4_exp
-#     configs and applies the full patch chain (QSA triton indexer, GDN/NPU
-#     fused ops, MTP head, PLE n-gram CPU offload) before FSDPTurbo wrapping.
-#   - fsdp_turbo package: the mjy/FSDPTurbo deployment (qwen3_8 support),
-#     injected via PYTHONPATH ahead of any pip-installed fsdp_turbo —
-#     override FSDPTURBO_DIR if it lives elsewhere on the cluster.
-#   - Turbo plan: configs/turbo_config/lz_perf_1112.yaml (DP1/FSDP16/EP16).
-#   - HF checkpoint and training data paths are placeholders — fill the TODOs
-#     below before the first real run.
-#
-# Environment overrides:
-#   FSDPTURBO_DIR   # optional FSDPTurbo source checkout
-#   TURBO_CONFIG    # turbo yaml (default: configs/turbo_config/lz_perf_1112.yaml)
-#   HF_CHECKPOINT   # Qwen3.8-Flash-Next HF checkpoint dir
-#   DATA_DIR        # root of the training parquet files
-#   RAY_ADDRESS     # dashboard URL for a prepared Ray environment
+# Qwen3.8-Flash-Next 32k SFT recipe, 16 NPUs.
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RELAX_DIR="${RELAX_DIR:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
+TRAIN_DATA="${TRAIN_DATA:?Set TRAIN_DATA to the training parquet file}"
+HF_CHECKPOINT="${HF_CHECKPOINT:?Set HF_CHECKPOINT to the model directory}"
+
 ray stop -f
 set -ex
 set -o pipefail
@@ -31,21 +15,13 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 ulimit -n 65535
 
 
-# export FSDPTURBO_DIR="/mnt/share/l30055792/fsdp_relax/mjy/test"
-# export PYTHONPATH="$FSDPTURBO_DIR:${PYTHONPATH:-}"
-
-# Verify which fsdp_turbo code will be loaded BEFORE submitting the job.
-# This is the single source of truth — if the path is wrong, abort early.
-# echo "[FSDPTURBO_VERIFY] FSDPTURBO_DIR=${FSDPTURBO_DIR}"
-# echo "[FSDPTURBO_VERIFY] PYTHONPATH=${PYTHONPATH}"
-# PYTHONPATH="${PYTHONPATH}" python3 -c "import fsdp_turbo; print('[FSDPTURBO_VERIFY] loaded from:', fsdp_turbo.__file__)" 2>/dev/null || echo "[FSDPTURBO_VERIFY] WARNING: fsdp_turbo not importable on head node, will be loaded inside Ray worker"
-
 now=$(date "+%Y%m%d-%H%M")
 echo 当前时间:${now}
 
-TURBO_CONFIG="/mnt/share/l30055792/fsdp_relax/Relax1119/configs/turbo_config/share_32k_rh.yaml"
-LOG_PATH="/mnt/share/l30055792/fsdp_relax/logs/turbo/32k_share-turbo-nople-${now}.log"
-export TRITON_CACHE_DIR="/mnt/share/l30055792/fsdp_relax/triton_cache"
+TURBO_CONFIG="${TURBO_CONFIG:-${SCRIPT_DIR}/configs/share_32k_rh.yaml}"
+LOG_PATH="${LOG_PATH:-${RELAX_DIR}/log/turbo/share_32k_rh-${now}.log}"
+export TRITON_CACHE_DIR="${RELAX_DIR}/.cache/triton-share_32k_rh"
+mkdir -p "$(dirname -- "${LOG_PATH}")"
 
 echo "==============" 2>&1 | tee "${LOG_PATH}"
 cat "$0" 2>&1 | tee -a "${LOG_PATH}"
@@ -84,7 +60,7 @@ fi
 export PYTHONUNBUFFERED=1
 export FSDP_DEBUG=${FSDP_DEBUG:-0}
 export CPU_AFFINITY_CONF=${CPU_AFFINITY_CONF:-1}
-export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-1} # old 2
+export TASK_QUEUE_ENABLE=${TASK_QUEUE_ENABLE:-1}
 export ASCEND_LAUNCH_BLOCKING=0
 
 rm -rf "${TRITON_CACHE_DIR}"
@@ -96,24 +72,6 @@ mkdir -p "${TRITON_CACHE_DIR}"
 export RELAX_SFT_ROPE_FP32=1
 export RELAX_SFT_ROUTER_FP32=1
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-
-# --- Explicit sources: Relax + FSDPTurbo ---
-# Relax comes from this checkout; fsdp_turbo comes from the only_data/test tree
-# (it carries the fused-op knobs: qhc/use_fused_cce/use_megamoe/...).
-# Exported BEFORE the entrypoint is sourced so local-npu.sh / ray-job-npu.sh
-# embed them into the job's RUNTIME_ENV_JSON PYTHONPATH. PYTHONPATH precedes
-# site-packages, so this shadows any pip-installed fsdp_turbo. The paths must
-# exist on every Ray node (shared mount).
-# export RELAX_DIR="/mnt/share/l30055792/fsdp_relax/SFT/perf/Relax"
-# export PYTHONPATH="${RELAX_DIR}:${PYTHONPATH:-}"
-# export RELAX_DIR="/mnt/share/l30055792/fsdp_relax/SFT/perf/only_data/Relax"
-# export FSDPTURBO_DIR="/mnt/share/l30055792/fsdp_relax/SFT/perf/only_data/test"
-# export PYTHONPATH="${FSDPTURBO_DIR}:${RELAX_DIR}:${PYTHONPATH:-}"
-
-# 930容器 老的relax + 新的fsdpturborn ok  
-# 1118容器 新的relax + 新的fsdptorborn 
-# 1118容器 新的relax + 容器自带的fsdptorborn  
 
 # Auto-source local environment when not launched via an external entrypoint
 # (local-npu.sh: Ray head with NPU visibility; local.sh: Ray head with
@@ -121,7 +79,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -z "${RAY_ADDRESS:-}" ]; then
     if [[ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]]; then
         source "${SCRIPT_DIR}/../../entrypoint/local-npu.sh"
-    else    
+    else
         source "${SCRIPT_DIR}/../../entrypoint/local.sh"
     fi
 fi
@@ -129,28 +87,19 @@ fi
 PROJECT_NAME="${PROJECT_NAME:=Relax/sft/qwen3.8}"
 EXP_NAME=qwen3.8-flash-next-sft-fsdp-turbo-npu16-perf-1112
 
-# data files (parquet/jsonl, OpenAI-messages or ShareGPT conversations).
-# Override these to point at your dataset / model directories.
-# DATA_DIR="${DATA_DIR:-/mnt/share/m00659926/data}"
-# MODEL_DIR="${MODEL_DIR:-/mnt/share/weight}"
-# HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR}/Qwen3.8-Flash-Next}
-# SAVE_DIR="${SAVE_DIR:-${SCRIPT_DIR}/../../../checkpoints/sft-perf-1112}"
-# LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/../../../log/turbo}"
-# export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${SCRIPT_DIR}/../../../.cache/triton}"
 TRAIN_FILES=(
-    "'/mnt/share/l30055792/fsdp_relax/SFT/start/dataset/synth-exp63-seed42/train.parquet'"
+    "'${TRAIN_DATA}'"
 )
 PROMPT_DATA="[$(IFS=,; echo "${TRAIN_FILES[*]}")]"
 
 BACKEND_ARGS=(
    --train-backend fsdp_turbo
-   --turbo-config ${TURBO_CONFIG}
+   --turbo-config "${TURBO_CONFIG}"
    --max-tokens-per-gpu 32768 # 32k
 )
 
 CKPT_ARGS=(
-   --hf-checkpoint /mnt/share/l30055792/models/Qwen3.8-Flash-Next
-#    --save /mnt/share/l30055792/models/Qwen3.8-Flash-Next-save-sft-fsdp-turbo-lyw-share
+   --hf-checkpoint "${HF_CHECKPOINT}"
 #    --save-interval 100000
    # --load ${SAVE_DIR}
    # --num-epoch 1

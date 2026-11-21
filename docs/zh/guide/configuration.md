@@ -42,11 +42,35 @@
 
 | 参数 | 类型 | 默认值 | 可选值 | 说明 |
 |------|------|--------|--------|------|
-| `--train-backend` | str | megatron | `megatron` | 训练后端选择 |
+| `--train-backend` | str | megatron | `megatron`, `fsdp`, `fsdp_turbo` | 训练后端选择 |
+| `--turbo-config` | str | None | YAML 路径或内联 JSON | FSDPTurbo 后端配置 |
 | `--qkv-format` | str | thd | `thd`, `bshd` | Megatron 后端的 QKV 布局。`bshd` 模式下不支持动态批处理，必须指定 `--micro-batch-size` |
 | `--megatron-to-hf-mode` | str | raw | `raw`, `bridge` | Megatron 到 HF 权重转换方式。`bridge` 使用 megatron bridge 自动转换 |
 | `--true-on-policy-mode` | flag | False | - | 是否启用真正的 on-policy 模式 |
 | `--fully-async` | flag | False | - | 是否使用全异步训练流水线 |
+
+### FSDPTurbo 配置与支持范围
+
+使用 `--train-backend fsdp_turbo --turbo-config <配置文件> --colocate` 选择该后端。当前支持离线 SFT 和同步 colocate GRPO；不支持 fully-async、hybrid、critic/reference 模型及独立 log-prob 服务入口，`--kl-coef` 必须为 `0`。
+
+优化器和学习率调度以 Turbo YAML 的 `optimizer` 字段为准，包括 `lr`、`min_lr`、`warmup_ratio` / `warmup_steps`、betas 和 weight decay。`--lr`、`--lr-decay-style` 等 Megatron 参数不会覆盖这些值；`--turbo-config` 使用内联 JSON 时遵循相同规则。全局 batch size、数据路径等 Relax 参数仍通过 CLI 设置。
+
+Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
+
+减层验证 YAML 位于 `scripts/training/sft/configs/`，生产配置位于 `configs/turbo_config/`。验证脚本中的模型和数据路径通过环境变量提供；例如在专用训练容器中设置：
+
+```bash
+export HF_CHECKPOINT=/data/models/Qwen3.8-Flash-Next
+export TRAIN_DATA=/data/datasets/train.parquet
+```
+
+`share_32k_rh.sh` 和 `share_32k_rh_loss.sh` 要求设置这两个变量，并支持 `TURBO_CONFIG`、`LOG_PATH` 覆盖。16-NPU CP2 回归脚本要求设置 `TRAIN_DATA`；未设置 `HF_CHECKPOINT` 时，从 `${MODEL_DIR:-${HOME}/models}/Qwen3.8-Flash-Next` 加载模型，支持 `SAVE_DIR`、`LOG_DIR` 和 `LOG_FILE` 覆盖。该回归脚本使用已启动的专用 Ray head（端口 `39879`，dashboard 端口 `39865`）。
+
+CP2+chunk loss 使用 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-16xnpu-cp2-chunkloss.sh` 及同级 `configs/qwen3_8_flash_next_8layers_cp2_chunkloss_sft.yaml`，默认八层、16k、PLE `[2]`、MTP 关闭，E-FSDP=2，chunk size=512。默认不保存 checkpoint；设置 `SAVE_DIR` 可启用保存。基础 CP2 脚本支持 `LOAD_PATH` 恢复、`SAVE_INTERVAL` 指定保存间隔，以及 `SEQ_LENGTH`、`MAX_TOKENS_PER_GPU` 覆盖。
+
+16-NPU RL 减层脚本为 `scripts/training/text/run-qwen3.8-flash-next-rl-fsdp-turbo-16xnpu.sh`，配套 YAML 位于同级 `configs/qwen3_8_flash_next_4layers_ple_mtp_rl.yaml`，默认使用四层、PLE `[2]`、MTP 一层和 CP=1。设置 `HF_CHECKPOINT`、`PROMPT_SET` 后运行；`TURBO_CONFIG` 可覆盖配置路径。脚本默认通过 CLI 设置 1 GiB 的权重同步缓冲区（`UPDATE_WEIGHT_BUFFER_SIZE` 可覆盖），用于容纳 PLE HF 分片。它使用已启动的专用 Ray head，默认 GCS 地址为 `127.0.0.1:39879`、dashboard 为 `http://127.0.0.1:39865`，分别通过 `RAY_ADDRESS`、`RAY_API_SERVER_ADDRESS` 覆盖；启动 Ray 前应设置 `ulimit -n 65535`。
+
+FSDPTurbo 的 DCP 和 legacy 检查点均需包含 `lr_scheduler.pt` 才能通过 `--load` 恢复 scheduler 进度。缺少该文件的旧检查点会明确报错，不会根据 rollout 编号猜测 optimizer 更新次数。若只复用权重，应先导出为当前模型可加载的 HF 目录，再通过 `--hf-checkpoint` 开始新训练；不要将 DCP 分片目录直接作为 HF 目录使用。
 
 ---
 

@@ -9,10 +9,12 @@ set -o pipefail
 ulimit -n 65535
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
+source "$(command -v hyper_multicore_set_env.bash)"
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 export FSDPTURBO_DIR=/root/FSDPTurbo
 export SGLANG_DIR=/root/sglang
-export RELAX=/mnt/share/l30055792/fsdp_turbo/Relax1119
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export RELAX="${RELAX:-$(cd "${SCRIPT_DIR}/../../.." && pwd)}"
 export MEGATRON=/root/Megatron-LM
 export MEGATRON_BRIDGE_SRC=/root/Megatron-Bridge/src
 export MINDSPEED=/root/MindSpeed
@@ -25,8 +27,8 @@ export HCCL_SOCKET_IFNAME=lo
 export GLOO_SOCKET_IFNAME=lo
 export TP_SOCKET_IFNAME=lo
 export HCCL_CONNECT_TIMEOUT=7200
-export HCCL_HOST_SOCKET_PORT_RANGE=63000-63150
-export HCCL_NPU_SOCKET_PORT_RANGE=64000-64150
+export HCCL_HOST_SOCKET_PORT_RANGE="${HCCL_HOST_SOCKET_PORT_RANGE:-61700-61850}"
+export HCCL_NPU_SOCKET_PORT_RANGE="${HCCL_NPU_SOCKET_PORT_RANGE:-61900-62050}"
 export ASCEND_COREDUMP_SIGNAL=none
 export ACLNN_CACHE_LIMIT=100000
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -34,39 +36,43 @@ export RELAX_SFT_ROPE_FP32=1
 export RELAX_SFT_ROUTER_FP32=1
 export RAY_TMPDIR=/tmp
 export RAY_NO_WAIT=1
-export NUM_ROLLOUT=2
-export EXP_NAME=cann92-env-20261120-sft-cp2-8layers-r5
-export SUBMISSION_ID=cann92-env-20261120-sft-cp2-8layers-r5
-export MODEL_DIR=/mnt/share/weight
-export SAVE_DIR=/mnt/share/l30055792/RL/rl-run-state/cann92-env-20261120/sft/cp2-8layers/checkpoints
-export LOG_DIR=/mnt/share/l30055792/RL/rl-run-state/cann92-env-20261120/sft
-export LOG_FILE=/mnt/share/l30055792/RL/rl-run-state/cann92-env-20261120/sft/cp2-8layers-submit.log
+export NUM_ROLLOUT="${NUM_ROLLOUT:-2}"
+export EXP_NAME="${EXP_NAME:-qwen3.8-flash-next-8layers-cp2-mtp-ple}"
+export MODEL_DIR="${MODEL_DIR:-${HOME}/models}"
+export SAVE_DIR="${SAVE_DIR-${RELAX}/checkpoints/${EXP_NAME}}"
+export LOG_DIR="${LOG_DIR:-${RELAX}/log/${EXP_NAME}}"
+export LOG_FILE="${LOG_FILE:-${LOG_DIR}/submit.log}"
 export MASTER_ADDR=127.0.0.1
 export RAY_OVERRIDE_JOB_RUNTIME_ENV=1
-export RAY_ADDRESS=127.0.0.1:36389
+export RAY_ADDRESS="${RAY_ADDRESS:-127.0.0.1:39879}"
 export RELAX_ENTRYPOINT_MODE=local
 
 now=$(date "+%Y%m%d-%H%M%S")
+SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}}"
+RAY_API_SERVER_ADDRESS="${RAY_API_SERVER_ADDRESS:-http://${MASTER_ADDR}:39865}"
+SEQ_LENGTH="${SEQ_LENGTH:-16384}"
 PROJECT_NAME="${PROJECT_NAME:=Relax/sft/qwen3.8}"
 
 HF_CHECKPOINT=${HF_CHECKPOINT:-${MODEL_DIR}/Qwen3.8-Flash-Next}
+TRAIN_DATA="${TRAIN_DATA:?Set TRAIN_DATA to the training parquet file}"
 TRAIN_FILES=(
-    "'/mnt/share/s00791173/workspace/datasets/synth-exp63-seed42-le32k/synth-exp63-seed42-le32k.parquet'"
+    "'${TRAIN_DATA}'"
 )
 PROMPT_DATA="[$(IFS=,; echo "${TRAIN_FILES[*]}")]"
 
-TURBO_CONFIG="${TURBO_CONFIG:-${RELAX}/configs/turbo_config/qwen3_8_flash_next_8layers_cp2_sft.yaml}"
+TURBO_CONFIG="${TURBO_CONFIG:-${RELAX}/scripts/training/sft/configs/qwen3_8_flash_next_8layers_cp2_sft.yaml}"
 
 BACKEND_ARGS=(
    --train-backend fsdp_turbo
-   --turbo-config ${TURBO_CONFIG}
-   --max-tokens-per-gpu 32768
+   --turbo-config "${TURBO_CONFIG}"
+   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-${SEQ_LENGTH}}"
 )
 
 CKPT_ARGS=(
    --hf-checkpoint "${HF_CHECKPOINT}"
-   --save "${SAVE_DIR}"
-   --save-interval 100000
+   ${SAVE_DIR:+--save "${SAVE_DIR}"}
+   ${LOAD_PATH:+--load "${LOAD_PATH}"}
+   --save-interval "${SAVE_INTERVAL:-1}"
    --num-epoch 10
    --num-rollout "${NUM_ROLLOUT:-2}"
 )
@@ -88,8 +94,8 @@ SFT_ARGS=(
    --sft-cpt-template multimodal
    --apply-chat-template
    --apply-chat-template-kwargs '{"add_generation_prompt":false}'
-   --rollout-max-context-len 32768
-   --seq-length 32768
+   --rollout-max-context-len "${SEQ_LENGTH}"
+   --seq-length "${SEQ_LENGTH}"
    --multimodal-keys '{"image":"images"}'
    --global-batch-size 16
    --use-dynamic-batch-size
@@ -130,9 +136,9 @@ print(json.dumps({"env_vars": env}))
 ENVJSON
 )
 cd "$RELAX"
-serve shutdown -y --address="http://${MASTER_ADDR}:38275"
+serve shutdown -y --address="${RAY_API_SERVER_ADDRESS}"
 
-ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://${MASTER_ADDR}:38275" \
+ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_API_SERVER_ADDRESS}" \
    --submission-id "${SUBMISSION_ID:-${EXP_NAME}-${now}}" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
    --runtime-env-json="${RUNTIME_ENV_JSON}" \

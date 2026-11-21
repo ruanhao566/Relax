@@ -11,6 +11,72 @@ index a47495e..6f9b154 100644
          {}
        mtp.layers.{*}.mlp.experts:
          {}
+diff --git a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
+index 2693a37..d1c08e8 100644
+--- a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
++++ b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
+@@ -348,6 +348,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+         kv_group, kv_rank, kv_size = get_kv_allgather_context()
+         cp_group, _cp_rank, cp_size = get_flattened_cp_context()
+         ulysses_size = dist.get_world_size(group)
++        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", False))
+         if cp_size == 1:
+             return original(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
+         if kv_size * ulysses_size != cp_size:
+@@ -359,7 +360,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+         if self.config._attn_implementation != "sdpa":
+             raise ValueError("Qwen4 QSA CP requires SDPA.")
+         batch, local_length, _ = hidden_states.shape
+-        if batch != 1:
++        if batch != 1 and sparse_gather:
+             raise ValueError("Qwen4 QSA CP currently requires batch size 1.")
+         full_length = local_length * cp_size
+         if attention_mask is None or attention_mask.shape != (batch, full_length):
+@@ -377,7 +378,6 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
+         chunk_size = getattr(self.config, "qsa_cp_query_chunk_size", 128) or 128
+         if not isinstance(chunk_size, int) or chunk_size <= 0:
+             raise ValueError("qsa_cp_query_chunk_size must be a positive integer.")
+-        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", True))
+         indexer = self.indexer
+         if indexer.index_kv_heads != 1:
+             raise ValueError("Qwen4 QSA CP currently requires one indexer KV head.")
+diff --git a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
+index 72eb352..f235a37 100644
+--- a/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
++++ b/fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ # Copyright (c) 2024 Meta Inc.
+ import logging
++from dataclasses import replace
+ from typing import Set, List, Any, Optional
+ 
+ import torch
+@@ -32,6 +33,13 @@ from fsdp_turbo.utils.dtype import get_dtype
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _forward_output_policy(module, policy):
++    if policy.output_dtype is None or not getattr(module, "fsdp_preserve_forward_output", False):
++        return policy
++    module.fsdp_original_output_dtype = policy.output_dtype
++    return replace(policy, output_dtype=None)
++
++
+ def fully_shard_parallel_modules(
+     model: torch.nn.Module, fsdp_mesh: DeviceMesh, fsdp_plan: FSDPPlanConfig, ep_plan: EPPlanConfig = None
+ ) -> torch.nn.Module:
+@@ -64,8 +72,10 @@ def fully_shard_parallel_modules(
+                 output_dtype=None,
+                 cast_forward_inputs=policy.cast_forward_inputs,
+             )
++        module_config["mp_policy"] = _forward_output_policy(module, module_config["mp_policy"])
+         hook_module = find_hook_module(module, hook_modules)
+         fully_shard_fn(module, hook_module=hook_module, **module_config)
++    config["mp_policy"] = _forward_output_policy(model, config["mp_policy"])
+     fully_shard_fn(model, **config)
+     if ignored_modules and fsdp_mesh.device_type != "cpu":
+         device = torch.device(f"{fsdp_mesh.device_type}:{torch.accelerator.current_device_index()}")
 diff --git a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py b/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
 index 4da0623..87861c4 100644
 --- a/fsdp_turbo/distributed/vocab_parallel/vocab_parallel.py
@@ -47,11 +113,126 @@ index 596b9d6..a40ae58 100644
  
      local_padding_idx = None
      if module.padding_idx is not None:
+diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
+index b5b2a56..6f031de 100644
+--- a/fsdp_turbo/fsdp_turbo_config.py
++++ b/fsdp_turbo/fsdp_turbo_config.py
+@@ -674,7 +674,7 @@ class FSDPTurboConfig:
+         if any(
+             module_name_match(pattern, name)
+             for pattern in [*recompute_patterns, *swap_patterns]
+-            for name in ("", "model.head")
++            for name in ("", "model.head", "lm_head")
+         ):
+             raise ValueError("memory.chunk_loss cannot wrap the head or root in recompute/swap_activation hooks.")
+ 
+diff --git a/fsdp_turbo/memory/chunk_loss/sft_head.py b/fsdp_turbo/memory/chunk_loss/sft_head.py
+new file mode 100644
+index 0000000..c1a3ea2
+--- /dev/null
++++ b/fsdp_turbo/memory/chunk_loss/sft_head.py
+@@ -0,0 +1,79 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
++from __future__ import annotations
++
++import torch
++import torch.distributed as dist
++from torch import nn
++from torch.nn import functional as F
++from torch.utils.checkpoint import checkpoint
++
++
++def shard_sft_targets(targets: torch.Tensor, local_sequence_length: int, group) -> torch.Tensor:
++    """Align globally shifted labels with actual Ulysses hidden-state shards.
++
++    The caller reduces token losses across CP ranks and compensates for
++    FSDP gradient averaging; this helper performs no loss reduction.
++    """
++    size = dist.get_world_size(group)
++    padded_length = local_sequence_length * size
++    if targets.size(1) > padded_length:
++        raise ValueError("SFT targets exceed the padded hidden-state sequence length")
++    targets = F.pad(targets, (0, padded_length - targets.size(1)), value=-100)
++    rank = dist.get_rank(group)
++    return targets.narrow(1, rank * local_sequence_length, local_sequence_length).contiguous()
++
++
++class SFTChunkedLMHead(nn.Linear):
++    """Keep projection and token loss in one FSDP-managed module call."""
++
++    fsdp_preserve_forward_output = True
++    fsdp_original_output_dtype: torch.dtype | None = None
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        *,
++        targets: torch.Tensor | None = None,
++        chunk_rows: int = 512,
++        model_output_dtype: torch.dtype | None = None,
++    ) -> torch.Tensor:
++        """Return logits, or FP32 per-token NLL for next-token-aligned targets."""
++        head_output_dtype = self.fsdp_original_output_dtype
++        if targets is None:
++            logits = super().forward(hidden_states)
++            return logits.to(head_output_dtype) if head_output_dtype is not None else logits
++
++        def chunk_nll(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
++            logits = F.linear(hidden, weight)
++            if head_output_dtype is not None:
++                logits = logits.to(head_output_dtype)
++            if model_output_dtype is not None:
++                logits = logits.to(model_output_dtype)
++            with torch.autocast(device_type=logits.device.type, enabled=False):
++                return F.cross_entropy(logits.float(), labels, reduction="none", ignore_index=-100)
++
++        flat_targets = targets.reshape(-1)
++        flat_hidden = hidden_states[:, :targets.size(1)].reshape(-1, hidden_states.size(-1))
++        indices = flat_targets.ne(-100).nonzero().flatten()
++        if indices.numel():
++            selected_hidden = flat_hidden.index_select(0, indices)
++            selected_targets = flat_targets.index_select(0, indices)
++        else:
++            # Keep the head and backbone in the backward graph on ranks with
++            # zero valid labels, including zero-weight alignment microbatches.
++            selected_hidden = hidden_states[0, :1]
++            selected_targets = flat_targets.new_full((1,), -100)
++
++        use_checkpoint = torch.is_grad_enabled() and (selected_hidden.requires_grad or self.weight.requires_grad)
++        losses = []
++        for hidden, labels in zip(selected_hidden.split(chunk_rows), selected_targets.split(chunk_rows)):
++            if use_checkpoint:
++                loss = checkpoint(
++                    chunk_nll, hidden, self.weight, labels, use_reentrant=False, preserve_rng_state=False
++                )
++            else:
++                loss = chunk_nll(hidden, self.weight, labels)
++            losses.append(loss)
++        selected_nll = torch.cat(losses)
++        token_nll = selected_nll.new_zeros(flat_targets.shape).index_copy(0, indices, selected_nll[:indices.numel()])
++        return token_nll.reshape_as(targets)
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 5d34e59..79443ef 100644
+index 5d34e59..0bcac3d 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-@@ -370,11 +370,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -46,6 +46,7 @@ Overrides, by concern:
+   - Qwen4ExpForConditionalGeneration: MTP block and MTP loss wiring
+ """
+ 
++import copy
+ import logging
+ import os
+ from collections.abc import Callable
+@@ -55,6 +56,8 @@ import torch.distributed as dist
+ import torch.nn.functional as F
+ from torch import nn
+ 
++from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
++
+ from transformers import AutoModel
+ from transformers.cache_utils import Cache
+ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+@@ -370,11 +371,19 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                  "gdn_implementation='eager' does not support skip_gdn_recompute; "
                  "use gdn_implementation='triton' or disable skip_gdn_recompute."
              )
@@ -72,7 +253,7 @@ index 5d34e59..79443ef 100644
          )
          self.norm = Qwen4ExpTextRMSNormGated(
              self.head_v_dim, eps=self.layer_norm_epsilon, activation=config.output_gate_type or config.hidden_act
-@@ -443,6 +451,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -443,6 +452,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -80,7 +261,7 @@ index 5d34e59..79443ef 100644
                  )
              elif conv_impl == "triton_with_transpose":
                  # Triton-with-transpose path (no contiguous transpose of weight);
-@@ -453,6 +462,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
+@@ -453,6 +463,7 @@ class Qwen4ExpTextGatedDeltaNet(HFQwen4ExpTextGatedDeltaNet):
                      bias=self.conv1d.bias,
                      activation=self.activation,
                      cu_seqlens=cu_seqlens,
@@ -88,7 +269,7 @@ index 5d34e59..79443ef 100644
                  )
              else:
                  mixed_qkv = mixed_qkv.transpose(1, 2)
-@@ -593,7 +603,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
+@@ -593,7 +604,7 @@ class Qwen4ExpTextNGramEmbeddingCpu(Qwen4ExpTextNGramEmbedding):
          self._ngram_hf_dir = getattr(config, "_ngram_hf_dir", None)
          if ple_on_cpu:
              _save_ngram_dims(self, config)
@@ -97,7 +278,7 @@ index 5d34e59..79443ef 100644
          # Stash the config-derived head vocab sizes/offsets as plain Python
          # lists: from_pretrained loads the checkpoint's buffer copies, which
          # may reflect a different ngram_vocab_size_base
-@@ -613,22 +623,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
+@@ -613,22 +624,28 @@ class Qwen4ExpTextPLELayer(HFQwen4ExpTextPLELayer):
      def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int, ple_layer_index: int):
          super().__init__(config, layer_idx, ple_layer_index)
          self.ple_embedding = Qwen4ExpTextNGramEmbeddingCpu(config, config.ple_embed_dim, layer_idx, ple_layer_index)
@@ -129,27 +310,260 @@ index 5d34e59..79443ef 100644
          self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
          self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
          self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
-@@ -654,6 +670,19 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
- class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
-     """Qwen MTP adapter with flattened CP sharding and local embedding."""
+@@ -652,13 +669,43 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
  
+ 
+ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+-    """Qwen MTP adapter with flattened CP sharding and local embedding."""
++    """Qwen MTP adapter with flattened CP sharding, local embedding and the
++    checkpoint-aligned hyper-connection head (``fc_embedding``/``fc_hidden``).
++    """
++
 +    def __init__(self, config, layer_cls, norm_cls, hyper_connection_mixer_cls=None):
-+        super().__init__(config, layer_cls, norm_cls, hyper_connection_mixer_cls)
-+        hidden = config.hidden_size
-+        self.fc_embedding = nn.Linear(hidden, hidden, bias=False)
-+        self.fc_hidden = nn.Linear(hidden, hidden, bias=False)
-+        del self.fc
-+        self.fc = self._fuse_streams
-+        self.norm = nn.Identity()
-+
-+    def _fuse_streams(self, concatenated):
-+        inputs_embeds, hidden_states = concatenated.chunk(2, dim=-1)
-+        return self.fc_embedding(inputs_embeds) + self.fc_hidden(hidden_states)
-+
++        nn.Module.__init__(self)
++        self.config = config
++        self.hc_count = max(1, int(getattr(config, "hc_count", None) or 1))
++        hidden_size = config.hidden_size
++        hc_count = self.hc_count
++        layer_config = copy.deepcopy(config)
++        layer_config.num_hidden_layers = 1
++        layer_config.layer_types = ["full_attention"]
++        layer_config.ple_layer_ids = []
++        self.layers = nn.ModuleList(
++            [layer_cls(layer_config, 0, is_mtp=True)] if config.mtp_num_layers > 0 else []
++        )
++        self.pre_fc_norm_embedding = norm_cls(hidden_size, eps=config.rms_norm_eps)
++        self.pre_fc_norm_hidden = norm_cls(hidden_size * hc_count, eps=config.rms_norm_eps)
++        self.fc_embedding = nn.Linear(hidden_size, hidden_size, bias=False)
++        self.fc_hidden = nn.Linear(hidden_size, hidden_size, bias=False)
++        if hc_count > 1:
++            if hyper_connection_mixer_cls is None:
++                raise RuntimeError(
++                    "hc_count is set but no hyper_connection_mixer_cls provided; "
++                    "cannot collapse hyper-connection features without a mixer."
++                )
++            self.hyper_connection_mixer = hyper_connection_mixer_cls(config, use_combine=False)
++        else:
++            self.hyper_connection_mixer = None
+ 
      def forward(  # pylint: disable=arguments-differ
          self,
          hidden_states: torch.Tensor,
-@@ -975,6 +1004,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+         input_ids: torch.Tensor | None = None,
+         labels: torch.Tensor | None = None,
++        mtp_loss_mask: torch.Tensor | None = None,
+         attention_mask: torch.Tensor | None = None,
+         position_ids: torch.LongTensor | None = None,
+         past_key_values: Cache | None = None,
+@@ -672,7 +719,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+         logits_to_keep: int | torch.Tensor = 0,
+         **kwargs: Unpack[TransformersKwargs],
+     ) -> list[torch.Tensor] | None:
+-        """Run MTP with block-aligned CP shards and optional local token embedding."""
++        """Run MTP with block-aligned CP shards and optional local token embedding.
++
++        ``mtp_loss_mask`` marks supervised *predictions*: position ``i`` means
++        "predicting token ``i + 1`` is supervised" (the same next-token frame as
++        Megatron's ``full_loss_masks``). It is applied to the already shifted
++        labels, so each depth supervises exactly the token its head predicts;
++        the mask itself only advances one extra position per depth.
++        """
+         if input_ids is None or labels is None:
+             return None
+         if not self.layers:
+@@ -684,7 +738,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+             avg_per_step_token_num = getattr(loss_function, "avg_per_step_token_num", None)
+             if avg_per_step_token_num is None:
+                 raise KeyError("per_token_loss must use PrefetchGradAccDataLoader")
+-            original_num_tokens = (labels > -1).sum()
++            original_num_tokens = mtp_loss_mask.sum() if mtp_loss_mask is not None else (labels > -1).sum()
+             global_avg_num_tokens = avg_per_step_token_num.detach().clone()
+             torch.distributed.all_reduce(global_avg_num_tokens, op=torch.distributed.ReduceOp.AVG)
+ 
+@@ -693,8 +747,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+         cp_group = ps.get_cp_group() if cp_enabled else None
+         cp_size = ps.get_cp_group_size() if cp_enabled else 1
+         use_cp = cp_size > 1
+-        # MTP decoder layers share the CP-aware GDN/QSA forwards, whose block
+-        # keys are pooled per shard: pad to a compress-ratio-aligned multiple.
+         compress_ratio = int(getattr(self.config, "indexer_compress_ratio", 1) or 1)
+         pad_multiple = cp_size * compress_ratio
+         use_packing = "cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None
+@@ -720,26 +772,15 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+             input_ids = shift_tensor(input_ids, cu_seqlens=cu_seqlens)
+             labels = shift_tensor(labels, fill_value=-100, cu_seqlens=cu_seqlens)
+             if cu_seqlens is not None:
+-                # The shared causal loss shifts once more; mask starts to protect the preceding sequence.
+                 labels.view(-1).index_fill_(0, cu_seqlens[1:-1], -100)
+-            # Embed only this rank's id shard under CP: the full-length
+-            # [B, S, hidden] embedding (2.5 GiB per rank at 512k), its
+-            # full-length backward gradient buffer and the all-gather that
+-            # carried it never materialize.  Forward values are unchanged
+-            # (row-wise gather, alignment tail zeroed below), and the
+-            # embedding weight gradient becomes the local-shard partial --
+-            # the same semantics as the main-model path, which the CP loss
+-            # scaling already compensates for.  (The legacy full-embedding
+-            # split delivered the CP-summed gradient on every rank, which
+-            # over-scaled the MTP embedding gradient by cp_size once the
+-            # loss compensation was applied on top.)
++            if mtp_loss_mask is not None:
++                mtp_loss_mask = mtp_loss_mask[:, :original_length]
++                if _mtp_step > 0:
++                    mtp_loss_mask = shift_tensor(mtp_loss_mask, fill_value=False, cu_seqlens=cu_seqlens)
+             local_embed = use_cp and getattr(self.config, "mtp_local_embedding", True)
+             if not local_embed:
+                 inputs_embeds = embed_tokens(input_ids)
+ 
+-            # _prepare_position_ids reads only [batch, sequence, device], so
+-            # the ids stand in for the embeds and both paths share one
+-            # position pipeline.
+             position_ids, text_position_ids, cache_position = self._prepare_position_ids(
+                 position_ids, input_ids, past_key_values, cache_position
+             )
+@@ -761,19 +802,18 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                         position_ids = F.pad(position_ids, (0, _pad_len), value=0)
+                     if labels is not None:
+                         labels = F.pad(labels, (0, _pad_len), value=-100)
++                    if mtp_loss_mask is not None:
++                        pad = mtp_loss_mask.new_zeros(*mtp_loss_mask.shape[:-1], _pad_len)
++                        mtp_loss_mask = torch.cat([mtp_loss_mask, pad], dim=-1)
++
++            if mtp_loss_mask is not None:
++                labels = labels.masked_fill(~mtp_loss_mask, -100)
+ 
+             if use_packing:
+                 causal_mask = None
+             elif getattr(decoder_layer, "layer_type", "full_attention") == "linear_attention":
+-                # The GDN decoder layer reads only ``conv_mask`` (never passed
+-                # here, so None); a 4-D SDPA mask would be materialized at FULL
+-                # length -- before the CP split below -- and never consumed,
+-                # costing S^2 device memory per MTP step.
+                 causal_mask = None
+             elif use_cp:
+-                # The CP-patched QSA forward requires the full padded
+-                # [batch, sequence] validity mask (the same contract as the
+-                # main model forward); it rejects a 4-D causal mask.
+                 if attention_mask is None:
+                     attention_mask = (
+                         torch.arange(_mtp_pre_pad_len + _pad_len, device=input_ids.device)[None, :] < _mtp_pre_pad_len
+@@ -794,8 +834,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                     generated = _generate_ulysses_cu_seqlen_params(text_position_ids)
+                     if generated is not None:
+                         kwargs["cu_seqlens"] = generated.squeeze(0).to(device=input_ids.device, dtype=torch.long)
+-                # The tensor padded to the block-aligned multiple differs by
+-                # path: ids (local embedding) or embeds (legacy).
+                 split_sizes = _cal_split_sizes((input_ids if local_embed else inputs_embeds).size(1), cp_size)
+                 position_ids = split_tensor_to_group(position_ids, cp_group, dim=2)
+                 text_position_ids = split_tensor_to_group(text_position_ids, cp_group, dim=1)
+@@ -803,16 +841,12 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                     local_ids = split_tensor_to_group(input_ids, cp_group, dim=1)
+                     inputs_embeds = embed_tokens(local_ids)
+                     if _pad_len > 0:
+-                        # Replicate the legacy pad-after-embedding zeros:
+-                        # rows at or beyond the pre-pad length are fake.
+                         valid = torch.arange(input_ids.size(1), device=input_ids.device) < _mtp_pre_pad_len
+                         local_valid = split_tensor_to_group(
+                             valid.view(1, -1).expand(input_ids.size(0), -1), cp_group, dim=1
+                         )
+                         inputs_embeds = inputs_embeds * local_valid.unsqueeze(-1).to(inputs_embeds.dtype)
+                 else:
+-                    # The shared primitive gathers dimension 0 in backward.
+-                    # Put sequence first so batches remain correctly ordered.
+                     inputs_embeds = (
+                         _split_forward_gather_backward(
+                             inputs_embeds.transpose(0, 1).contiguous(), cp_group, dim=0, split_sizes=split_sizes
+@@ -821,19 +855,26 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                         .contiguous()
+                     )
+ 
+-            position_embeddings = rotary_emb(hidden_states, position_ids)
+-
++            position_embeddings = rotary_emb(inputs_embeds, position_ids)
++
++            hidden_size = self.config.hidden_size
++            hc_count = self.hc_count
++            multi_width = hidden_size * hc_count
++            if hidden_states.size(-1) != multi_width:
++                raise ValueError(
++                    f"MTP input must be the pre-contraction hyper-connection stream "
++                    f"({multi_width} features, hc_count={hc_count} * hidden_size={hidden_size}), "
++                    f"got {hidden_states.size(-1)}; feed the last decoder layer's output, "
++                    "not the contracted last_hidden_state."
++                )
+             inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+             hidden_states = self.pre_fc_norm_hidden(hidden_states)
+-            hidden_states = self.fc(torch.cat([inputs_embeds, hidden_states], dim=-1))
+-
+-            # Qwen4Exp hyper-connection: decoder layers expect
+-            # `hc_count * hidden_size` features. Expand before the layer
+-            # (mirrors Qwen4ExpTextModel.forward line 1417) and collapse
+-            # afterwards via the shared hyper_connection_mixer (mirrors
+-            # line 1430). No-op for models without hyper-connections.
+-            if self.hc_count is not None:
+-                hidden_states = hidden_states.repeat(1, 1, self.hc_count)
++            batch, seq_len = hidden_states.shape[:2]
++            h_out = self.fc_hidden(hidden_states.reshape(-1, hidden_size))
++            h_out = h_out.view(batch, seq_len, hc_count, hidden_size)
++            hidden_states = (
++                self.fc_embedding(inputs_embeds).unsqueeze(2) + h_out
++            ).view(batch, seq_len, multi_width)
+ 
+             hidden_states = decoder_layer(
+                 hidden_states,
+@@ -846,32 +887,30 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                 **kwargs,
+             )
+ 
+-            if self.hc_count is not None:
+-                if self.hyper_connection_mixer is None:
+-                    raise RuntimeError(
+-                        f"MTP block has hc_count={self.hc_count} but hyper_connection_mixer is None. "
+-                        "Pass hyper_connection_mixer_cls when constructing the MTP block."
+-                    )
+-                hidden_states = self.hyper_connection_mixer(hidden_states)
+-
+-            hidden_states = self.norm(hidden_states)
++            head_states = (
++                self.hyper_connection_mixer(hidden_states)
++                if self.hyper_connection_mixer is not None else hidden_states
++            )
+ 
+             if getattr(self.config, "enable_chunk_loss", False) or getattr(
+                 self.config, "enable_dynamic_chunk_loss", False
+             ):
+-                mtp_loss = output_layer(hidden_states[:, slice_indices, :], loss_function, labels)
++                mtp_loss = output_layer(head_states[:, slice_indices, :], loss_function, labels)
+             else:
+-                mtp_logits = output_layer(hidden_states[:, slice_indices, :])
++                mtp_logits = output_layer(head_states[:, slice_indices, :])
+                 if labels is not None:
+-                    mtp_loss = loss_function(mtp_logits, labels, vocab_size=self.config.vocab_size)
++                    loss_kwargs = {} if calculate_per_token_loss else {
++                        "num_items_in_batch": labels[..., 1:].ne(-100).sum().clamp_min(1)
++                    }
++                    mtp_loss = loss_function(
++                        mtp_logits, labels, vocab_size=self.config.vocab_size, **loss_kwargs
++                    )
+                 else:
+                     mtp_loss = None
+ 
+             if all_mtp_loss is None:
+                 all_mtp_loss = []
+             if calculate_per_token_loss:
+-                # The MTP loss function returns the local loss sum. Match
+-                # Megatron's N/M correction, then use the main loss denominator D.
+                 mtp_labels = shift_tensor(labels, shifts=-1, dims=-1, fill_value=-100)
+                 mtp_num_tokens = (mtp_labels > -1).sum().clamp(min=1)
+                 mtp_loss = _MTPPerTokenLoss.apply(
+@@ -889,7 +928,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                 all_mtp_loss[i] = all_mtp_loss[i].sum() / cp_group_size
+         return all_mtp_loss
+ 
+-
+ class Qwen4ExpModel(HFQwen4ExpModel):
+     """Multimodal wrapper with the post-fusion block-aligned CP forward and fused language model.
+ 
+@@ -975,6 +1013,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  mm_token_type_ids=mm_token_type_ids,
              )
  
@@ -163,10 +577,64 @@ index 5d34e59..79443ef 100644
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -1275,13 +1311,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1003,6 +1048,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+                 group=cp_group,
+             )
+             attention_mask = {
++                "indexed_attention": full_validity,
+                 "full_attention": full_validity,
+                 "linear_attention": attention_mask,
+             }
+@@ -1128,7 +1174,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+         self.model = Qwen4ExpModel(config)
+         text_config = config.text_config
+         self.enable_chunk_loss = getattr(text_config, "enable_chunk_loss", False)
+-        if self.enable_chunk_loss:
++        self.sft_chunk_rows = getattr(text_config, "sft_chunk_rows", 0)
++        self.fsdp_preserve_forward_output = bool(self.sft_chunk_rows)
++        self.fsdp_original_output_dtype = None
++        if self.sft_chunk_rows:
++            from fsdp_turbo.memory.chunk_loss.sft_head import SFTChunkedLMHead
++
++            self.lm_head = SFTChunkedLMHead(text_config.hidden_size, text_config.vocab_size, bias=False)
++        elif self.enable_chunk_loss:
+             # Do not pass Python callables through ``from_pretrained``.  Newer
+             # Transformers versions forward unknown kwargs while constructing
+             # the generation config, where a function cannot be JSON encoded.
+@@ -1266,6 +1319,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+         past_key_values: Cache | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+         labels: torch.LongTensor | None = None,
++        mtp_loss_mask: torch.Tensor | None = None,
+         pixel_values: torch.Tensor | None = None,
+         pixel_values_videos: torch.Tensor | None = None,
+         image_grid_thw: torch.LongTensor | None = None,
+@@ -1275,13 +1329,36 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
          """Compute the main LM loss and optional MTP losses from one backbone pass."""
++        sft_targets = kwargs.pop("sft_targets", None)
++        if sft_targets is not None:
++            if not self.sft_chunk_rows:
++                raise ValueError("sft_targets requires the chunked SFT head.")
++            self._last_mtp_loss = None
++            outputs = self.model(
++                input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,
++                past_key_values=past_key_values, inputs_embeds=inputs_embeds,
++                pixel_values=pixel_values, pixel_values_videos=pixel_values_videos,
++                image_grid_thw=image_grid_thw, video_grid_thw=video_grid_thw,
++                mm_token_type_ids=mm_token_type_ids, return_dict=True, **kwargs,
++            )
++            hidden_states = outputs.last_hidden_state
++            ulysses_group, _, ulysses_size = get_ulysses_context()
++            if ulysses_size > 1:
++                from fsdp_turbo.memory.chunk_loss.sft_head import shard_sft_targets
++
++                sft_targets = shard_sft_targets(sft_targets, hidden_states.size(1), ulysses_group)
++            return self.lm_head(
++                hidden_states, targets=sft_targets, chunk_rows=self.sft_chunk_rows,
++                model_output_dtype=self.fsdp_original_output_dtype,
++            )
 +        mtp_only_labels = bool(kwargs.pop("mtp_only_labels", False))
          kwargs.update(
              input_ids=input_ids,
@@ -179,7 +647,42 @@ index 5d34e59..79443ef 100644
              pixel_values=pixel_values,
              pixel_values_videos=pixel_values_videos,
              image_grid_thw=image_grid_thw,
-@@ -1325,7 +1362,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1290,28 +1367,13 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+             logits_to_keep=logits_to_keep,
+         )
+         self._last_mtp_loss = None
+-        # Force hidden_states output so _compute_mtp_loss can access the last
+-        # layer's hidden state. Stock forward only returns hidden_states when
+-        # output_hidden_states=True; without this the MTP early-returns None.
+-        kwargs["output_hidden_states"] = True
+-
+-        # Fallback: capture last_hidden_state via a forward hook on the
+-        # language_model. The transformers 5.x @capture_outputs mechanism
+-        # silently returns None under FSDP2 + recompute (the _can_record_outputs
+-        # registry / decoder-layer hooks fail to fire), so output.hidden_states
+-        # ends up None and MTP never runs. Capturing last_hidden_state directly
+-        # bypasses capture_outputs entirely.
+-        captured = {"last_hidden_state": None}
+-
+-        def _capture_last_hs(module, inputs, output):
+-            if output is not None:
+-                try:
+-                    captured["last_hidden_state"] = output[0]
+-                except (IndexError, KeyError, TypeError):
+-                    captured["last_hidden_state"] = None
++        captured = {}
++
++        def capture_streams(module, inputs, output):
++            captured["hidden_states"] = output if isinstance(output, torch.Tensor) else output[0]
+ 
+-        language_model = self.model.language_model
+-        handle = language_model.register_forward_hook(_capture_last_hs)
++        # Capture the final decoder output before the terminal stream contraction.
++        handle = self.model.language_model.layers[-1].register_forward_hook(capture_streams)
+         try:
+             result = self._forward_with_chunk_loss(**kwargs)
+         finally:
+@@ -1325,26 +1387,18 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          else:
              return result
  
@@ -187,17 +690,31 @@ index 5d34e59..79443ef 100644
 +        if not self.enable_mtp or labels is None or input_ids is None:
              return result
  
-         # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
-@@ -1344,7 +1381,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+-        # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
+-        # the hook-captured last_hidden_state when capture_outputs failed.
+-        hidden_states = output.hidden_states[-1] if output.hidden_states else None
++        hidden_states = captured.get("hidden_states")
+         if hidden_states is None:
+-            hidden_states = captured["last_hidden_state"]
+-        if hidden_states is None:
+-            print_rank(
+-                logger.warning,
+-                "[MTP] hidden_states is None after forward; skipping MTP loss. "
+-                "Check capture_outputs / output_hidden_states propagation.",
+-            )
+-            return result
++            raise RuntimeError("MTP requires the last decoder layer's pre-contraction hidden states.")
+ 
          mtp_loss = self._compute_mtp_loss(
              hidden_states,
              input_ids=kwargs.get("input_ids"),
 -            labels=kwargs.get("labels"),
 +            labels=labels,
++            mtp_loss_mask=mtp_loss_mask,
              attention_mask=kwargs.get("attention_mask"),
              position_ids=kwargs.get("position_ids"),
              past_key_values=output.past_key_values,
-@@ -1589,18 +1626,23 @@ def _share_ngram_table(module, group=None) -> None:
+@@ -1589,18 +1643,23 @@ def _share_ngram_table(module, group=None) -> None:
              print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
              shm_path_list = [None]
  
@@ -225,14 +742,33 @@ index 5d34e59..79443ef 100644
                  device="cpu",
                  _weight=shared_weight,
              )
-@@ -1003,6 +1003,7 @@
-                 group=cp_group,
+diff --git a/fsdp_turbo/modules/gated_delta_net.py b/fsdp_turbo/modules/gated_delta_net.py
+index 0e7da27..969fbd0 100644
+--- a/fsdp_turbo/modules/gated_delta_net.py
++++ b/fsdp_turbo/modules/gated_delta_net.py
+@@ -22,6 +22,8 @@ import torch.distributed as dist
+ import torch.nn.functional as F
+ from torch import nn
+ 
++from fsdp_turbo.ops import get_op
++
+ from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_group
+ from fsdp_turbo.distributed.context_parallel.kv_allgather.conv_tail import conv_tail_exchange
+ from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import get_kv_allgather_context
+@@ -389,12 +391,7 @@ class GatedDeltaNet(nn.Module):
+                 use_qk_l2norm_in_kernel=True,
              )
-             attention_mask = {
-+                "indexed_attention": full_validity,
-                 "full_attention": full_validity,
-                 "linear_attention": attention_mask,
-             }
+         else:
+-            chunk_gated_delta_rule = _resolve_gdn_func(self, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule")
+-            if chunk_gated_delta_rule is None:
+-                raise RuntimeError(
+-                    f"Could not resolve chunk_gated_delta_rule for {type(self).__name__}; "
+-                    "no module in its MRO defines 'torch_chunk_gated_delta_rule'."
+-                )
++            chunk_gated_delta_rule = get_op("chunk_gated_delta_rule")
+             core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
+                 query,
+                 key,
 diff --git a/fsdp_turbo/ops/cuda/gdn.py b/fsdp_turbo/ops/cuda/gdn.py
 index 95670ee..66466b9 100644
 --- a/fsdp_turbo/ops/cuda/gdn.py
@@ -251,49 +787,6 @@ index 95670ee..66466b9 100644
  
  
  @register_op("fused_recurrent_gated_delta_rule", "cuda")
-diff --git a/fsdp_turbo/ops/npu/gdn.py b/fsdp_turbo/ops/npu/gdn.py
-index 09b8cda..bc59a90 100644
---- a/fsdp_turbo/ops/npu/gdn.py
-+++ b/fsdp_turbo/ops/npu/gdn.py
-@@ -33,15 +33,21 @@ def chunk_gdn_npu(
- ) -> tuple[torch.Tensor, torch.Tensor | None]:
-     """Use AscendC with fla_npu and MindSpeed Ops, otherwise delegate to FLA."""
-     if IS_FLA_NPU_AVAILABLE and IS_MINDSPEED_OPS_AVAILABLE:
--        from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
--
--        return chunk_gdn_ascendc(*args, **kwargs)
-+        try:
-+            from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
-+        except ImportError:
-+            if implementation == 'ascendc':
-+                raise
-+        else:
-+            return chunk_gdn_ascendc(*args, **kwargs)
-     if implementation == 'ascendc':
-         raise RuntimeError('AscendC GDN requires fla_npu and mindspeed_ops.')
-     log_warning_once(logger, 'AscendC GDN is unavailable; attempting FLA fallback.')
--    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-+    from fsdp_turbo.ops.fla_compat import drop_unsupported_kwargs, stock_chunk_gated_delta_rule
- 
--    return chunk_gated_delta_rule(*args, **kwargs)
-+    kernel = stock_chunk_gated_delta_rule()
-+    drop_unsupported_kwargs(kernel, kwargs)
-+    return kernel(*args, **kwargs)
- 
- 
- @register_op('fused_recurrent_gated_delta_rule', 'npu')
-diff --git a/tests/unit_tests/ops/test_gdn.py b/tests/unit_tests/ops/test_gdn.py
-index e40d965..a9fd8b0 100644
---- a/tests/unit_tests/ops/test_gdn.py
-+++ b/tests/unit_tests/ops/test_gdn.py
-@@ -29,6 +29,7 @@ def _npu_gdn_backends(monkeypatch):
-     fla.chunk_gated_delta_rule = Mock(return_value=(torch.zeros(1), None))
-     monkeypatch.setitem(sys.modules, 'fsdp_turbo.ops.npu.chunk_gdn_ascendc', ascendc)
-     monkeypatch.setitem(sys.modules, 'fla.ops.gated_delta_rule', fla)
-+    monkeypatch.setitem(sys.modules, 'fla.ops.gated_delta_rule.chunk', fla)
-     return module, ascendc, fla
- 
- 
 diff --git a/fsdp_turbo/ops/fla_compat.py b/fsdp_turbo/ops/fla_compat.py
 new file mode 100644
 index 0000000..6c049e8
@@ -361,40 +854,37 @@ index 0000000..6c049e8
 +    from mindspeed_ops.api.triton.chunk_gated_delta_rule import chunk_gated_delta_rule
 +
 +    return chunk_gated_delta_rule
-
-
-diff --git a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-index 2693a37..d1c08e8 100644
---- a/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-+++ b/fsdp_turbo/distributed/context_parallel/ulysses/ulysses_attention.py
-@@ -348,6 +348,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
-         kv_group, kv_rank, kv_size = get_kv_allgather_context()
-         cp_group, _cp_rank, cp_size = get_flattened_cp_context()
-         ulysses_size = dist.get_world_size(group)
-+        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", False))
-         if cp_size == 1:
-             return original(self, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs)
-         if kv_size * ulysses_size != cp_size:
-@@ -359,7 +360,7 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
-         if self.config._attn_implementation != "sdpa":
-             raise ValueError("Qwen4 QSA CP requires SDPA.")
-         batch, local_length, _ = hidden_states.shape
--        if batch != 1:
-+        if batch != 1 and sparse_gather:
-             raise ValueError("Qwen4 QSA CP currently requires batch size 1.")
-         full_length = local_length * cp_size
-         if attention_mask is None or attention_mask.shape != (batch, full_length):
-@@ -377,7 +378,6 @@ def get_qwen4_exp_ulysses_forward(original: Callable, group: dist.ProcessGroup)
-         chunk_size = getattr(self.config, "qsa_cp_query_chunk_size", 128) or 128
-         if not isinstance(chunk_size, int) or chunk_size <= 0:
-             raise ValueError("qsa_cp_query_chunk_size must be a positive integer.")
--        sparse_gather = bool(getattr(self.config, "qsa_sparse_gather", True))
-         indexer = self.indexer
-         if indexer.index_kv_heads != 1:
-             raise ValueError("Qwen4 QSA CP currently requires one indexer KV head.")
-
-
-
+diff --git a/fsdp_turbo/ops/npu/gdn.py b/fsdp_turbo/ops/npu/gdn.py
+index 09b8cda..bc59a90 100644
+--- a/fsdp_turbo/ops/npu/gdn.py
++++ b/fsdp_turbo/ops/npu/gdn.py
+@@ -33,15 +33,21 @@ def chunk_gdn_npu(
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Use AscendC with fla_npu and MindSpeed Ops, otherwise delegate to FLA."""
+     if IS_FLA_NPU_AVAILABLE and IS_MINDSPEED_OPS_AVAILABLE:
+-        from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
+-
+-        return chunk_gdn_ascendc(*args, **kwargs)
++        try:
++            from fsdp_turbo.ops.npu.chunk_gdn_ascendc import chunk_gdn_ascendc
++        except ImportError:
++            if implementation == 'ascendc':
++                raise
++        else:
++            return chunk_gdn_ascendc(*args, **kwargs)
+     if implementation == 'ascendc':
+         raise RuntimeError('AscendC GDN requires fla_npu and mindspeed_ops.')
+     log_warning_once(logger, 'AscendC GDN is unavailable; attempting FLA fallback.')
+-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
++    from fsdp_turbo.ops.fla_compat import drop_unsupported_kwargs, stock_chunk_gated_delta_rule
+ 
+-    return chunk_gated_delta_rule(*args, **kwargs)
++    kernel = stock_chunk_gated_delta_rule()
++    drop_unsupported_kwargs(kernel, kwargs)
++    return kernel(*args, **kwargs)
+ 
+ 
+ @register_op('fused_recurrent_gated_delta_rule', 'npu')
 diff --git a/fsdp_turbo/ops/triton/qsa_indexer.py b/fsdp_turbo/ops/triton/qsa_indexer.py
 index 2dc4746..d1318b9 100644
 --- a/fsdp_turbo/ops/triton/qsa_indexer.py
@@ -519,30 +1009,3 @@ index 2dc4746..d1318b9 100644
          block_budget: tl.constexpr,
          compress_ratio: tl.constexpr,
          BLOCK_T: tl.constexpr,
-
-diff --git a/fsdp_turbo/modules/gated_delta_net.py b/fsdp_turbo/modules/gated_delta_net.py
---- a/fsdp_turbo/modules/gated_delta_net.py
-+++ b/fsdp_turbo/modules/gated_delta_net.py
-@@ -21,6 +21,8 @@
- import torch.distributed as dist
- import torch.nn.functional as F
- from torch import nn
-+
-+from fsdp_turbo.ops import get_op
- 
- from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_group
- from fsdp_turbo.distributed.context_parallel.kv_allgather.conv_tail import conv_tail_exchange
-@@ -389,12 +391,7 @@
-                 use_qk_l2norm_in_kernel=True,
-             )
-         else:
--            chunk_gated_delta_rule = _resolve_gdn_func(self, "chunk_gated_delta_rule", "torch_chunk_gated_delta_rule")
--            if chunk_gated_delta_rule is None:
--                raise RuntimeError(
--                    f"Could not resolve chunk_gated_delta_rule for {type(self).__name__}; "
--                    "no module in its MRO defines 'torch_chunk_gated_delta_rule'."
--                )
-+            chunk_gated_delta_rule = get_op("chunk_gated_delta_rule")
-             core_attn_out, last_recurrent_state = chunk_gated_delta_rule(
-                 query,
-                 key,

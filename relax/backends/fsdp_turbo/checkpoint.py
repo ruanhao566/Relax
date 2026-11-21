@@ -332,7 +332,11 @@ if _HAS_DCP:
         """Save local shards; published ``.metadata`` certifies all ranks
         finished."""
         os.makedirs(output_dir, exist_ok=True)
-        dcp.save({"app": _AppState(model, optimizer, rollout_id)}, checkpoint_id=output_dir)
+        dcp.save(
+            {"app": _AppState(model, optimizer, rollout_id)},
+            checkpoint_id=output_dir,
+            process_group=get_gloo_group(),
+        )
 
     def _load_dcp(load_dir: str, model: torch.nn.Module, optimizer: torch.optim.Optimizer | None) -> int:
         """Resume DCP shards in place and return ``saved_rollout_id + 1``.
@@ -340,7 +344,12 @@ if _HAS_DCP:
         Host memory stays at one local shard per rank.
         """
         app = _AppState(model, optimizer, 0)
-        dcp.load({"app": app}, checkpoint_id=load_dir, planner=_OptimStateTolerantLoadPlanner())
+        dcp.load(
+            {"app": app},
+            checkpoint_id=load_dir,
+            planner=_OptimStateTolerantLoadPlanner(),
+            process_group=get_gloo_group(),
+        )
         logger.info(
             f"[fsdp_turbo] load_checkpoint: resumed DCP sharded checkpoint from {load_dir} "
             f"(next rollout_id={app.rollout_id + 1})"
@@ -493,6 +502,7 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer,
     hf_config,
     tokenizer,
+    lr_scheduler=None,
 ) -> None:
     """Save model and optimizer state under ``args.save/<step>``.
 
@@ -503,6 +513,10 @@ def save_checkpoint(
         return
     output_dir = os.path.join(args.save, str(rollout_id))
     rank = dist.get_rank()
+
+    if rank == 0 and lr_scheduler is not None:
+        os.makedirs(output_dir, exist_ok=True)
+        torch.save(lr_scheduler.state_dict(), os.path.join(output_dir, "lr_scheduler.pt"))
 
     use_dcp = Envs.RELAX_FSDPTURBO_CKPT_DCP and _HAS_DCP
     if Envs.RELAX_FSDPTURBO_CKPT_DCP and not _HAS_DCP and rank == 0:
@@ -702,6 +716,7 @@ def load_checkpoint(
     optimizer: torch.optim.Optimizer | None,
     hf_config,
     tokenizer,
+    lr_scheduler=None,
 ) -> int:
     """Resume a DCP or legacy HF checkpoint from ``--load``.
 
@@ -734,7 +749,9 @@ def load_checkpoint(
                 f"[fsdp_turbo] load_checkpoint: {load_dir} is a DCP sharded checkpoint but "
                 "torch.distributed.checkpoint is unavailable in this build; cannot resume it"
             )
-        return _load_dcp(load_dir, model, optimizer)
+        resumed_rollout_id = _load_dcp(load_dir, model, optimizer)
+        _restore_lr_scheduler(load_dir, lr_scheduler)
+        return resumed_rollout_id
 
     # Broadcast only the path and step; every rank reads the multi-GB files
     # directly through mmap/page cache.
@@ -967,4 +984,18 @@ def load_checkpoint(
                 f"[fsdp_turbo] load_checkpoint: rebuilt {rebuilt} Adam moment tensor(s) in the "
                 f"from-scratch zeros_like(param) form ({skipped} value copy skipped on shape mismatch)"
             )
+    if optimizer_state is not None:
+        _restore_lr_scheduler(load_dir, lr_scheduler)
     return int(resumed_rollout_id)
+
+
+def _restore_lr_scheduler(load_dir: str, lr_scheduler) -> None:
+    if lr_scheduler is None:
+        return
+    path = os.path.join(load_dir, "lr_scheduler.pt")
+    if not os.path.isfile(path):
+        raise ValueError(
+            "Checkpoint has no LR scheduler state; exact resume is unavailable. "
+            "Use the exported weights as a fresh training checkpoint instead."
+        )
+    lr_scheduler.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))

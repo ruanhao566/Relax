@@ -174,8 +174,7 @@ RUN git clone https://gitcode.com/Ascend/FSDPTurbo.git /root/FSDPTurbo && \
     git checkout 86c476bde97f657e0a0a70fd2a093ffbdb61e0cb && \
     git apply --check /root/Relax/docker/npu_patch/fsdpturbo.patch && \
     git apply /root/Relax/docker/npu_patch/fsdpturbo.patch && \
-    pip install -e . --no-deps --no-build-isolation && \
-    pip install transformers==5.16.1
+    pip install -e . --no-deps --no-build-isolation
 
 RUN python -m pip install --no-cache-dir --no-deps \
         transformers==5.19.0 \

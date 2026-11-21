@@ -21,7 +21,7 @@ relax_performance:
   # qsa_id2mask_implementation: "triton" # eager | triton (requires ascendc indexer)
   # rmsnormgated_implementation: "triton" # eager | triton
   # gdn_implementation: "ascendc"       # eager | triton | ascendc
-  # causal_conv1d_implementation: "ascendc" # eager | triton | triton_with_transpose | ascendc -triton 
+  # causal_conv1d_implementation: "ascendc" # eager | triton | triton_with_transpose | ascendc -triton
 model:
   model_name_or_path: Qwen3.8-Flash-Next
   tokenizer_name_or_path: Qwen3.8-Flash-Next
@@ -30,13 +30,13 @@ model:
   ple_layer_ids: []
   mtp_num_layers: 0
   mtp_loss_scaling_factor: 0.1
-  
+
   # # qhc_implementation: "triton"        # eager | triton | ascendc (upstream)
   # # qsa_indexer_implementation: "ascendc" # original baseline implementation
   # # qsa_id2mask_implementation: "triton" # eager | triton (requires ascendc indexer)
   # # rmsnormgated_implementation: "triton" # eager | triton
   # # gdn_implementation: "ascendc"       # eager | triton | ascendc
-  # # causal_conv1d_implementation: "triton" # eager | triton | triton_with_transpose | ascendc -triton 
+  # # causal_conv1d_implementation: "triton" # eager | triton | triton_with_transpose | ascendc -triton
   # use_fused_gated_rms_norm: false   # compatibility flag; must remain false ？
   # use_fused_cce: true             # Triton tiled linear CE; requires MTP=0; supports Ulysses CP ？
   # rmsnorm_implementation: "triton" # torch_npu | triton ？
