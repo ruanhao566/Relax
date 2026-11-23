@@ -99,7 +99,7 @@ memory:
     - model.language_model.layers.{*}
     - mtp.layers.{*}
   chunk_loss: true
-  chunk_loss_size: 512
+  chunk_loss_size: 2048
 quantization:
   quantization_plan: null
 relax_performance:
