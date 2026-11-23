@@ -72,7 +72,7 @@ CKPT_ARGS=(
    --hf-checkpoint "${HF_CHECKPOINT}"
    ${SAVE_DIR:+--save "${SAVE_DIR}"}
    ${LOAD_PATH:+--load "${LOAD_PATH}"}
-   --save-interval "${SAVE_INTERVAL:-1}"
+   ${SAVE_DIR:+--save-interval "${SAVE_INTERVAL:-1}"}
    --num-epoch 10
    --num-rollout "${NUM_ROLLOUT:-2}"
 )
@@ -97,14 +97,15 @@ SFT_ARGS=(
    --rollout-max-context-len "${SEQ_LENGTH}"
    --seq-length "${SEQ_LENGTH}"
    --multimodal-keys '{"image":"images"}'
-   --global-batch-size 16
+   --global-batch-size "${GLOBAL_BATCH_SIZE:-16}"
+   --micro-batch-size "${MICRO_BATCH_SIZE:-1}"
    --use-dynamic-batch-size
    --sft-oversize-strategy skip
    --calculate-per-token-loss
    --balance-data
    --per-rank-fetch
    --sft-prefetch-num-workers 16
-   --sft-prefetch-buffer-size 512
+   --sft-prefetch-buffer-size "${SFT_PREFETCH_BUFFER_SIZE:-512}"
    "${PER_TOKEN_LOSS_FLAG[@]}"
    "${FREEZE_PARITY_ARGS[@]}"
 )
@@ -128,6 +129,7 @@ keys = (
     "ASCEND_COREDUMP_SIGNAL", "PYTORCH_NPU_ALLOC_CONF", "ACLNN_CACHE_LIMIT",
     "RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32", "STREAMS_PER_DEVICE", "ASCEND_USE_FIA",
     "SGLANG_QSA_EXPAND_NATIVE_MIN_ROWS",
+    "CPU_AFFINITY_CONF", "TASK_QUEUE_ENABLE",
 )
 env = {key: os.environ[key] for key in keys if key in os.environ}
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"
@@ -144,7 +146,7 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_API_SERVER_ADDRESS}" \
    --runtime-env-json="${RUNTIME_ENV_JSON}" \
    -- python3 -m relax.entrypoints.train \
    --resource '{"sft": [1, 0], "actor": [1, 16]}' \
-   --sft-max-in-flight-steps 4 \
+   --sft-max-in-flight-steps "${SFT_MAX_IN_FLIGHT_STEPS:-4}" \
    --num-data-storage-units 8 \
    --nnodes 1 \
    --num-gpus-per-node 16 \

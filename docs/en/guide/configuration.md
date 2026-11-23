@@ -57,6 +57,23 @@ The Turbo YAML `optimizer` section controls the optimizer and learning-rate sche
 
 Ulysses CP is currently SFT-only. Qwen4 Exp SFT supports CP with `memory.chunk_loss: true`; `memory.chunk_loss_size` sets the chunk row count. This requires TP=1, MTP disabled, and `memory.chunk_batch: false`. `chunk_batch` and `chunk_loss` are separate settings and are not interchangeable.
 
+Additional Qwen4-Exp SFT optimizations are opt-in under `relax_performance`:
+
+| Field | Choices / default | Purpose |
+| --- | --- | --- |
+| `rmsnorm_implementation` | `native` / `triton`; default `native` | Ordinary RMSNorm |
+| `moe_implementation` | `native` / `megamoe`; default `native` | Execute experts through the installed hyper-multicore package |
+| `gdn_grouped_qk` | Boolean; default `false` | Avoid expanding Q/K heads for AscendC GDN; requires `gdn_implementation=ascendc` and the matching FSDPTurbo patch |
+| `token_chunk_size` | Nonnegative integer; default `0` | Globally aligned chunks for narrow projections, QHC, routing and shared experts; `4096` selects the reference numerical strategy |
+| `vision_frame_chunk_size` | Nonnegative integer; default `0` | Frame-local SDPA, merger and chunked patch projection |
+| `vision_load_balance` | Boolean; default `false` | Redistribute image/video frames within the existing FSDP group and return features to their original samples |
+
+MegaMoE uses FSDPTurbo's existing custom dispatcher and preserves parameter/checkpoint keys. Vision balancing requires TP=1, Ulysses CP, and an FSDP group containing complete CP groups; enabling it defaults to the frame-local path with 4096-patch chunks. Vision weights remain trainable; gradients with respect to pixel inputs require CP=1. These additional vision, token-chunk and MegaMoE options currently support SFT only. Chunking is a numerical strategy and does not guarantee a speedup.
+
+Explicit AscendC indexer and NPU attention backends also support Ulysses CP with the matching FSDPTurbo patch. Routing uses the full original sequence; communication padding is removed before attention and restored before the return exchange. KV-AllGather/KCP and KV cache are unsupported on this path. Full-sequence routing materializes a dense mask, so its memory and speed should be measured for the target sequence length.
+
+Use `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-16xnpu-vision-megamoe.sh` with its adjacent `configs/qwen3_8_flash_next_8layers_vision_megamoe_sft.yaml`. Defaults are eight layers, 16 NPUs, CP1, PLE/MTP disabled, a 32k sequence limit, GBS32, microbatch1, two in-flight steps, and chunk loss 2048. It reuses the base SFT entry point and accepts `GLOBAL_BATCH_SIZE`, `MICRO_BATCH_SIZE`, `SFT_MAX_IN_FLIGHT_STEPS`, and `SFT_PREFETCH_BUFFER_SIZE` overrides. Existing recipes do not automatically enable these options.
+
 Reduced-layer validation YAMLs live in `scripts/training/sft/configs/`; production configurations live in `configs/turbo_config/`. Supply model and data paths through environment variables. For example, in a dedicated training container:
 
 ```bash

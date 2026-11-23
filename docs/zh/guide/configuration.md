@@ -57,6 +57,23 @@
 
 Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
 
+Qwen4-Exp 的附加 SFT 优化通过 `relax_performance` 显式启用，默认关闭：
+
+| 字段 | 可选值 / 默认值 | 用途 |
+| --- | --- | --- |
+| `rmsnorm_implementation` | `native` / `triton`，默认 `native` | 普通 RMSNorm |
+| `moe_implementation` | `native` / `megamoe`，默认 `native` | 使用已安装的 hyper-multicore 执行专家计算 |
+| `gdn_grouped_qk` | 布尔值，默认 `false` | 避免展开 AscendC GDN 的 Q/K 头，要求 `gdn_implementation=ascendc` 及对应的 FSDPTurbo patch |
+| `token_chunk_size` | 非负整数，默认 `0` | 按全局 token 边界固定窄投影、QHC、路由及共享专家的分块；`4096` 对应参考数值策略 |
+| `vision_frame_chunk_size` | 非负整数，默认 `0` | 逐帧 SDPA、merger 及分块 patch 投影 |
+| `vision_load_balance` | 布尔值，默认 `false` | 在现有 FSDP 组内分配图像和视频帧，再将特征还原给原样本 |
+
+MegaMoE 使用 FSDPTurbo 现有的 custom dispatcher，保留原参数及 checkpoint 键。视觉负载均衡要求 TP=1、使用 Ulysses CP，且 FSDP 组包含完整 CP 组；开启时默认使用 4096-patch 的逐帧路径。视觉权重可以训练；若需要像素输入本身的梯度，则要求 CP=1。这些附加视觉、token 分块及 MegaMoE 选项当前仅支持 SFT，不保证分块本身能加速。
+
+使用对应的 FSDPTurbo patch 后，显式 AscendC indexer 和 NPU attention 也支持 Ulysses CP。路由使用原始全序列，attention 前去掉通信补齐的尾部，返回通信前再补齐。该路径不支持 KV-AllGather/KCP 和 KV cache。全序列路由会构造稠密 mask，需要按目标序列长度实测显存和性能。
+
+参考入口为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-16xnpu-vision-megamoe.sh`，配套 `configs/qwen3_8_flash_next_8layers_vision_megamoe_sft.yaml`；默认八层、16 die、CP1、PLE/MTP关闭、32k 上限、GBS32、microbatch1、两步在途和 chunk loss 2048。脚本复用基础 SFT 入口，支持 `GLOBAL_BATCH_SIZE`、`MICRO_BATCH_SIZE`、`SFT_MAX_IN_FLIGHT_STEPS`、`SFT_PREFETCH_BUFFER_SIZE` 覆盖。已有配置不会自动开启这些优化。
+
 减层验证 YAML 位于 `scripts/training/sft/configs/`，生产配置位于 `configs/turbo_config/`。验证脚本中的模型和数据路径通过环境变量提供；例如在专用训练容器中设置：
 
 ```bash
