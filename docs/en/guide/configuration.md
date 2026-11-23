@@ -42,11 +42,52 @@ For common configuration usage and examples, see the [Quick Start Guide](./quick
 
 | Parameter | Type | Default | Options | Description |
 |-----------|------|---------|---------|-------------|
-| `--train-backend` | str | megatron | `megatron` | Training backend selection |
+| `--train-backend` | str | megatron | `megatron`, `fsdp`, `fsdp_turbo` | Training backend selection |
+| `--turbo-config` | str | None | YAML path or inline JSON | FSDPTurbo backend configuration |
 | `--qkv-format` | str | thd | `thd`, `bshd` | QKV layout for Megatron backend. Dynamic batching not supported in `bshd` mode; must specify `--micro-batch-size` |
 | `--megatron-to-hf-mode` | str | raw | `raw`, `bridge` | Megatron to HF weight conversion method. `bridge` uses megatron bridge for automatic conversion |
 | `--true-on-policy-mode` | flag | False | - | Whether to enable true on-policy mode |
 | `--fully-async` | flag | False | - | Whether to use fully asynchronous training pipeline |
+
+### FSDPTurbo Configuration and Supported Modes
+
+Select this backend with `--train-backend fsdp_turbo --turbo-config <config> --colocate`. It currently supports offline SFT and synchronous colocated GRPO. Fully async and hybrid training, critic/reference models, and standalone log-probability services are unsupported; `--kl-coef` must be `0`.
+
+The Turbo YAML `optimizer` section controls the optimizer and learning-rate schedule, including `lr`, `min_lr`, `warmup_ratio` / `warmup_steps`, betas, and weight decay. Megatron arguments such as `--lr` and `--lr-decay-style` do not override these values. Inline JSON passed through `--turbo-config` follows the same rules. Relax arguments such as global batch size and data paths remain CLI settings.
+
+Ulysses CP is currently SFT-only. Qwen4 Exp SFT supports CP with `memory.chunk_loss: true`; `memory.chunk_loss_size` sets the chunk row count. This requires TP=1, MTP disabled, and `memory.chunk_batch: false`. `chunk_batch` and `chunk_loss` are separate settings and are not interchangeable.
+
+Additional Qwen4-Exp SFT optimizations are opt-in under `relax_performance`:
+
+| Field | Choices / default | Purpose |
+| --- | --- | --- |
+| `rmsnorm_implementation` | `native` / `triton`; default `native` | Ordinary RMSNorm |
+| `moe_implementation` | `native` / `megamoe`; default `native` | Execute experts through the installed hyper-multicore package |
+| `gdn_grouped_qk` | Boolean; default `false` | Avoid expanding Q/K heads for AscendC GDN; requires `gdn_implementation=ascendc` and the matching FSDPTurbo patch |
+| `token_chunk_size` | Nonnegative integer; default `0` | Globally aligned chunks for narrow projections, QHC, routing and shared experts; `4096` selects the reference numerical strategy |
+| `vision_frame_chunk_size` | Nonnegative integer; default `0` | Frame-local SDPA, merger and chunked patch projection |
+| `vision_load_balance` | Boolean; default `false` | Redistribute image/video frames within the existing FSDP group and return features to their original samples |
+
+MegaMoE uses FSDPTurbo's existing custom dispatcher and preserves parameter/checkpoint keys. Vision balancing requires TP=1, Ulysses CP, and an FSDP group containing complete CP groups; enabling it defaults to the frame-local path with 4096-patch chunks. Vision weights remain trainable; gradients with respect to pixel inputs require CP=1. These additional vision, token-chunk and MegaMoE options currently support SFT only. Chunking is a numerical strategy and does not guarantee a speedup.
+
+Explicit AscendC indexer and NPU attention backends also support Ulysses CP with the matching FSDPTurbo patch. Routing uses the full original sequence; communication padding is removed before attention and restored before the return exchange. KV-AllGather/KCP and KV cache are unsupported on this path. Full-sequence routing materializes a dense mask, so its memory and speed should be measured for the target sequence length.
+
+Use `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-16xnpu-vision-megamoe.sh` with its adjacent `configs/qwen3_8_flash_next_8layers_vision_megamoe_sft.yaml`. Defaults are eight layers, 16 NPUs, CP1, PLE/MTP disabled, a 32k sequence limit, GBS32, microbatch1, two in-flight steps, and chunk loss 2048. It reuses the base SFT entry point and accepts `GLOBAL_BATCH_SIZE`, `MICRO_BATCH_SIZE`, `SFT_MAX_IN_FLIGHT_STEPS`, and `SFT_PREFETCH_BUFFER_SIZE` overrides. Existing recipes do not automatically enable these options.
+
+Reduced-layer validation YAMLs live in `scripts/training/sft/configs/`; production configurations live in `configs/turbo_config/`. Supply model and data paths through environment variables. For example, in a dedicated training container:
+
+```bash
+export HF_CHECKPOINT=/data/models/Qwen3.8-Flash-Next
+export TRAIN_DATA=/data/datasets/train.parquet
+```
+
+`share_32k_rh.sh` and `share_32k_rh_loss.sh` require both variables and accept `TURBO_CONFIG` and `LOG_PATH` overrides. The 16-NPU CP2 regression script requires `TRAIN_DATA`; when `HF_CHECKPOINT` is unset, it loads `${MODEL_DIR:-${HOME}/models}/Qwen3.8-Flash-Next`. It accepts `SAVE_DIR`, `LOG_DIR`, and `LOG_FILE` overrides and expects a dedicated Ray head on port `39879` with dashboard port `39865`.
+
+Use `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-16xnpu-cp2-chunkloss.sh` with `configs/qwen3_8_flash_next_8layers_cp2_chunkloss_sft.yaml` beside it for CP2 plus chunk loss: eight layers, 16k, PLE `[2]`, MTP disabled, E-FSDP=2, and 512 rows per chunk. Saving is disabled by default; set `SAVE_DIR` to enable it. The base CP2 script accepts `LOAD_PATH`, `SAVE_INTERVAL`, `SEQ_LENGTH`, and `MAX_TOKENS_PER_GPU` overrides.
+
+The 16-NPU RL recipe is `scripts/training/text/run-qwen3.8-flash-next-rl-fsdp-turbo-16xnpu.sh`, with `configs/qwen3_8_flash_next_4layers_ple_mtp_rl.yaml` beside it. It defaults to four layers, PLE `[2]`, one MTP layer, and CP=1. Set `HF_CHECKPOINT` and `PROMPT_SET`; use `TURBO_CONFIG` to override the YAML path. The CLI weight-update buffer defaults to 1 GiB to fit PLE HF shards and accepts an `UPDATE_WEIGHT_BUFFER_SIZE` override. The recipe expects an existing dedicated Ray head: GCS defaults to `127.0.0.1:39879` and the dashboard to `http://127.0.0.1:39865`, overridden by `RAY_ADDRESS` and `RAY_API_SERVER_ADDRESS`. Set `ulimit -n 65535` before starting Ray.
+
+Both DCP and legacy FSDPTurbo checkpoints need `lr_scheduler.pt` to restore scheduler progress with `--load`. Older checkpoints without it fail explicitly instead of inferring optimizer update counts from rollout IDs. To reuse only the weights, first export a compatible HF model directory and start a new run with `--hf-checkpoint`; a DCP shard directory is not an HF model directory.
 
 ---
 

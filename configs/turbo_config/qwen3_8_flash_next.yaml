@@ -1,26 +1,5 @@
-# ============================================================
-# Qwen3.8-Flash-Next (qwen4_exp) — FSDPTurbo plan for Relax, 8xNPU smoke
-#
-# Usage:
-#   --train-backend fsdp_turbo --turbo-config configs/turbo_config/qwen3_8_flash_next_8npu_smoke.yaml
-#
-# Smoke profile: 2 language layers (set model.num_hidden_layers) + MTP on.
-# For the full 64-NPU run, copy this file and raise
-# distributed.fully_shard_parallel_size / expert_parallel_size to 64 and
-# model.num_hidden_layers to null (full 48 layers).
-#
-# Parallel plan for 8 NPUs: FSDP=8 + EP=8 (512 experts / 8 = 64 per card),
-# dp=1, tp=1, Ulysses CP=2: the 8 ranks all draw the same batch (Regime A) and
-# each CP pair splits the fused sequence in halves (post-fusion, inside the
-# patched Qwen4ExpModel.forward). Loss aggregation is CP-aware in Relax's SFT
-# path (model_utils.sft_microbatch_loss / sft_microbatch_nll_stats); the CP
-# gradient compensation (cp_all_reduce_forward_backward) cancels the FSDP
-# average over the fsdp domain which includes the CP pair.
-# The ~51B-param PLE n-gram embedding is VP-sharded on device and TRAINABLE
-# (distributed.vp_plan; parent module FSDP-ignored, child ngram_embedding
-# managed by vp_plan). Remove the vocab_*/vp_plan section to fall back to the
-# frozen CPU-offload path.
-# ============================================================
+# Qwen3.8-Flash-Next: full-layer, 128-NPU SFT plan.
+# --turbo-config configs/turbo_config/qwen3_8_flash_next.yaml
 
 # --- Model Configuration ---
 relax_performance:
@@ -29,7 +8,7 @@ model:
   model_name_or_path: "Qwen3.8-Flash-Next"
   tokenizer_name_or_path: "Qwen3.8-Flash-Next"
   torch_dtype: "fp32"
-  num_hidden_layers: null          # smoke; null = full 48 layers
+  num_hidden_layers: null          # null uses all checkpoint layers
   mtp_num_layers: 1             # MTP head (patched in by the actor)
   ple_layer_ids: [2]
   mtp_loss_scaling_factor: 0.1

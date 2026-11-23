@@ -73,12 +73,11 @@ BACKEND_ARGS=(
 CKPT_ARGS=(
    --hf-checkpoint "${HF_CHECKPOINT}"
    --save "${SAVE_DIR}"
-   --save-interval 5000
+   ${LOAD_PATH:+--load "${LOAD_PATH}"}
+   --save-interval "${SAVE_INTERVAL:-5000}"
    # --num-rollout 1000
    --num-epoch 3
 )
-
-[ "${CALC_PER_TOKEN_LOSS:-1}" != "0" ] && PER_TOKEN_LOSS_FLAG=(--calculate-per-token-loss)
 
 [ "${FREEZE_INDEXER_VISUAL:-1}" != "0" ] && FREEZE_PARITY_ARGS=(
     --freeze-params-name-list \
@@ -109,7 +108,6 @@ SFT_ARGS=(
    --sft-train-data-prefetch
    --sft-prefetch-buffer-size 2048
    --seed 1234
-   "${PER_TOKEN_LOSS_FLAG[@]}"
    "${FREEZE_PARITY_ARGS[@]}"
 )
 

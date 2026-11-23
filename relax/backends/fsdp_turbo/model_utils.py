@@ -8,12 +8,20 @@ local sequence shards, and SFT statistics are reduced over the CP group.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+import os
+import re
+import types
+from argparse import Namespace
+from typing import Any, Callable, Mapping, Sequence
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional
 
+from relax.backends.fsdp_turbo.router_precision import enable_qwen4_router_fp32
+from relax.engine.sft.runtime import is_sft_mode
+from relax.utils.device import make_current_torch_device
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.training.ppo_utils import compute_policy_loss
 
@@ -168,6 +176,8 @@ def _forward_token_nll(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor,
     temperature: float = 1.0,
+    *,
+    sft_targets: torch.Tensor | None = None,
     **model_kwargs,
 ) -> torch.Tensor:
     """Return next-token NLL as fp32 ``[B, T-1]`` using chunked fused CE.
@@ -179,14 +189,18 @@ def _forward_token_nll(
     _ensure_mm_token_type_ids(model, input_ids, model_kwargs)
     # Route labels only to MTP; the main head uses the chunked NLL below.
     labels = model_kwargs.pop("labels", None)
+    mtp_loss_mask = model_kwargs.pop("mtp_loss_mask", None)
     forward_kwargs = {"use_cache": False, **model_kwargs}
+    if sft_targets is not None:
+        return model(input_ids=input_ids, attention_mask=attention_mask, sft_targets=sft_targets, **forward_kwargs)
     # MTP-patched models (Qwen3.8/qwen4_exp) consume the final hidden states
     # in their forward hook; without this the MTP loss silently never runs.
-    inner = getattr(model, "model", model)
+    inner = model if getattr(model, "mtp", None) is not None else getattr(model, "model", model)
     if getattr(inner, "mtp", None) is not None:
         forward_kwargs["output_hidden_states"] = True
         if labels is not None:
             forward_kwargs["labels"] = labels
+            forward_kwargs["mtp_loss_mask"] = mtp_loss_mask
             forward_kwargs["mtp_only_labels"] = True
     logits = model(input_ids=input_ids, attention_mask=attention_mask, **forward_kwargs).logits
 
@@ -235,7 +249,7 @@ def _take_mtp_loss(model: torch.nn.Module) -> torch.Tensor | None:
     FSDP2 rebuilds the output dataclass and drops dynamic attributes. Return
     None when no loss was produced, including ``no_grad`` evaluation.
     """
-    inner = getattr(model, "model", model)
+    inner = model if hasattr(model, "_last_mtp_loss") else getattr(model, "model", model)
     mtp_loss = getattr(inner, "_last_mtp_loss", None)
     if mtp_loss is None:
         return None
@@ -244,7 +258,7 @@ def _take_mtp_loss(model: torch.nn.Module) -> torch.Tensor | None:
         mtp_loss = [loss for loss in mtp_loss if loss is not None]
         if not mtp_loss:
             return None
-        mtp_loss = torch.mean(torch.stack(mtp_loss))
+        mtp_loss = torch.stack(mtp_loss).sum()
     return mtp_loss
 
 
@@ -291,7 +305,8 @@ def _collate_multimodal_inputs(
     multimodal_train_inputs: Sequence[Mapping[str, Any] | None] | None,
     microbatch: Sequence[int],
     device: torch.device,
-) -> dict[str, torch.Tensor]:
+    preserve_vision_metadata: bool = False,
+) -> dict[str, Any]:
     """Concatenate multimodal tensors along dim 0 in sample order.
 
     Qwen-VL grid metadata describes image boundaries, so no padding is needed.
@@ -308,7 +323,18 @@ def _collate_multimodal_inputs(
                 continue  # per-token field: rebuilt in _ensure_mm_token_type_ids
             tensor = value if isinstance(value, torch.Tensor) else torch.as_tensor(value)
             per_key.setdefault(key, []).append(tensor)
-    return {key: torch.cat(tensors, dim=0).to(device) for key, tensors in per_key.items()}
+    combined = {key: torch.cat(tensors, dim=0) for key, tensors in per_key.items()}
+    result = {key: tensor.to(device) for key, tensor in combined.items()}
+    if preserve_vision_metadata:
+        grids = {}
+        for modality in ("image", "video"):
+            grid = combined.get(modality + "_grid_thw")
+            if grid is not None:
+                if grid.device.type != "cpu":
+                    raise ValueError("Vision adapters require CPU grid metadata before device transfer")
+                grids[modality] = grid.tolist()
+        result["_relax_vision_grids"] = grids
+    return result
 
 
 def _slice_response_log_probs(
@@ -451,6 +477,20 @@ def _supervised_mask(loss_mask: torch.Tensor, total_length: int, device: torch.d
     return aligned[: total_length - 1].to(device=device)
 
 
+def _chunked_sft_targets(
+    model: torch.nn.Module, input_ids: torch.Tensor, rollout_data: Mapping[str, Any], microbatch: Sequence[int]
+) -> torch.Tensor | None:
+    if not getattr(getattr(model, "model", model), "sft_chunk_rows", 0):
+        return None
+
+    targets = torch.full_like(input_ids[:, 1:], -100)
+    for row, sample_index in enumerate(microbatch):
+        length = int(rollout_data["total_lengths"][sample_index])
+        mask = _supervised_mask(rollout_data["loss_masks"][sample_index], length, input_ids.device)
+        targets[row, : length - 1] = input_ids[row, 1:length].masked_fill(mask == 0, -100)
+    return targets
+
+
 def sft_step_supervised_tokens(rollout_data: Mapping[str, Any]) -> int:
     """Count supervised next-token positions over all samples in the step.
 
@@ -493,7 +533,12 @@ def sft_microbatch_loss(
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(rollout_data.get("multimodal_train_inputs"), microbatch, device)
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
 
     eos_token_id = None
     for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
@@ -508,16 +553,25 @@ def sft_microbatch_loss(
             break
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
     mtp_labels = None
+    mtp_loss_mask = None
     if mtp_loss_scaling:
-        # MTP shifts these HF labels itself; -100 ignores padding and unsupervised tokens.
-        mtp_labels = torch.full_like(input_ids, -100)
+        mtp_labels = input_ids.masked_fill(~attention_mask.bool(), -100)
+        mtp_loss_mask = torch.zeros_like(input_ids, dtype=torch.bool)
         for row, sample_index in enumerate(microbatch):
             total_length = int(total_lengths[sample_index])
             supervised = rollout_data["loss_masks"][sample_index].to(device=device, dtype=torch.bool)
-            mtp_labels[row, :total_length] = input_ids[row, :total_length].masked_fill(
-                ~supervised[:total_length], -100
-            )
-    token_nll = _forward_token_nll(model, input_ids, attention_mask, labels=mtp_labels, **mm_kwargs)
+            # Position i supervises token i+1, matching Megatron's full_loss_masks.
+            mtp_loss_mask[row, : total_length - 1] = supervised[1:total_length]
+    targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
+    token_nll = _forward_token_nll(
+        model,
+        input_ids,
+        attention_mask,
+        labels=mtp_labels,
+        mtp_loss_mask=mtp_loss_mask,
+        sft_targets=targets,
+        **mm_kwargs,
+    )
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []
@@ -596,10 +650,16 @@ def sft_microbatch_nll_stats(
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(rollout_data.get("multimodal_train_inputs"), microbatch, device)
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
 
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-    token_nll = _forward_token_nll(model, input_ids, attention_mask, **mm_kwargs)
+    targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
+    token_nll = _forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **mm_kwargs)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
     nll_sums: list[torch.Tensor] = []
@@ -1351,3 +1411,622 @@ def load_deepseek_v4_model(
     return prepare_deepseek_v4_model_for_fsdp(
         model, device=device, parameter_dtype=torch_dtype, move_to_device=move_to_device
     )
+
+
+def _is_qwen4_exp(hf_config) -> bool:
+    """Qwen3.8-Flash-Next (qwen4_exp) detection — plain or composite config."""
+    for candidate in (hf_config, getattr(hf_config, "text_config", None)):
+        if getattr(candidate, "model_type", "") == "qwen4_exp":
+            return True
+    return False
+
+
+def _is_deepseek_v4(hf_config) -> bool:
+    """DeepSeek-V4 (deepseek_v4) detection — plain or composite config."""
+    for candidate in (hf_config, getattr(hf_config, "text_config", None)):
+        if getattr(candidate, "model_type", "") == "deepseek_v4":
+            return True
+    return False
+
+
+def _apply_param_freeze(model: torch.nn.Module, args: Namespace) -> None:
+    """Apply parameter freeze regexes to HF names before FSDP2 sharding.
+
+    FSDP2 shards parameters individually, but ``requires_grad`` must be settled
+    before gradient machinery is built.
+    """
+    only_train = getattr(args, "only_train_params_name_list", None)
+    freeze = getattr(args, "freeze_params_name_list", None)
+    if not only_train and not freeze:
+        return
+
+    if only_train:
+        for name, param in model.named_parameters():
+            param.requires_grad = False
+            for pattern in only_train:
+                if re.search(pattern, name):
+                    param.requires_grad = True
+                    break
+    if freeze:
+        for name, param in model.named_parameters():
+            for pattern in freeze:
+                if re.search(pattern, name):
+                    param.requires_grad = False
+                    break
+
+    trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+    frozen = [name for name, param in model.named_parameters() if not param.requires_grad]
+    logger.info(
+        f"[fsdp_turbo] param freeze applied (only-train patterns={only_train or []}, "
+        f"freeze patterns={freeze or []}): {len(frozen)} frozen / {len(trainable)} trainable "
+        f"params; frozen sample: {frozen[:5]}"
+    )
+
+
+def _exclude_frozen_visual_from_fsdp(model: torch.nn.Module, fsdp_plan: Any) -> bool:
+    """Keep optional, fully frozen vision forwards free of FSDP collectives."""
+    visual = getattr(getattr(model, "model", None), "visual", None)
+    if visual is None or any(param.requires_grad for param in visual.parameters()):
+        return False
+    ignored_modules = list(fsdp_plan.ignored_modules or [])
+    for pattern in ("model.visual", "model.visual.*"):
+        if pattern not in ignored_modules:
+            ignored_modules.append(pattern)
+    fsdp_plan.ignored_modules = ignored_modules
+    return True
+
+
+def _materialize_frozen_visual(model: torch.nn.Module, fsdp_plan: Any, master_dtype: torch.dtype) -> None:
+    """Place ignored vision weights on the compute device after checkpoint
+    load."""
+    from fsdp_turbo.utils.dtype import get_dtype
+
+    visual = model.get_submodule("model.visual")
+    if any(param.requires_grad for param in visual.parameters()):
+        raise RuntimeError("Replicated vision weights must be fully frozen.")
+    compute_dtype = get_dtype(fsdp_plan.param_dtype) if fsdp_plan.param_dtype else master_dtype
+    visual.to(device=make_current_torch_device(), dtype=compute_dtype)
+    logger.info("[qwen4_exp] fully frozen visual replicated on compute device, excluded from FSDP collectives")
+
+
+def _pin_fp_state_to_compute_dtype(model: torch.nn.Module, turbo_config, master_dtype: torch.dtype) -> None:
+    """Pin floating-point buffers to the FSDP2 compute dtype.
+
+    FSDP2 mixed precision re-casts managed parameters only; buffers retain the
+    master dtype. Managed parameters must keep a uniform original dtype, so
+    they are not pinned here. Qwen4 text rotary frequencies stay in FP32 by
+    default; visual frequencies follow Megatron's BF16 path.
+    """
+    from fsdp_turbo.utils.dtype import get_dtype
+
+    fsdp_plan = getattr(getattr(turbo_config, "distributed", None), "fsdp_plan", None)
+    param_dtype_str = getattr(fsdp_plan, "param_dtype", None) if fsdp_plan is not None else None
+    compute_dtype = get_dtype(param_dtype_str) if param_dtype_str else None
+    if compute_dtype is None or compute_dtype == master_dtype:
+        return
+
+    rotary_buffer_ids = set()
+    if Envs.RELAX_SFT_ROPE_FP32:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRotaryEmbedding
+
+        for module in model.modules():
+            if isinstance(module, Qwen4ExpTextRotaryEmbedding):
+                rotary_buffer_ids.update(id(buffer) for buffer in module.buffers(recurse=False))
+
+    pinned_buffers = []
+    preserved_rotary_buffers = []
+    for name, buffer in model.named_buffers():
+        if id(buffer) in rotary_buffer_ids:
+            buffer.data = buffer.data.float()
+            preserved_rotary_buffers.append(name)
+            continue
+        if buffer is not None and buffer.is_floating_point() and buffer.dtype != compute_dtype:
+            buffer.data = buffer.data.to(compute_dtype)
+            pinned_buffers.append(name)
+
+    logger.info(
+        f"[fsdp_turbo] master dtype {master_dtype} != compute dtype {compute_dtype}: pinned "
+        f"{len(pinned_buffers)} floating-point buffers (sample: {pinned_buffers[:5]}) to {compute_dtype}"
+    )
+    if preserved_rotary_buffers:
+        logger.info(f"[SFT RoPE FP32] preserved frequency buffers: {preserved_rotary_buffers}")
+
+
+def _pin_ngram_tables_to_bf16(model: torch.nn.Module) -> None:
+    """Re-pin CPU-offloaded PLE n-gram tables to bf16 after materialization.
+
+    Shared-memory loading can give non-source ranks the fp32 placeholder dtype;
+    these frozen FSDP-ignored tables must not promote activations.
+    """
+    from fsdp_turbo.models.qwen.modeling_qwen4_exp import Qwen4ExpTextNGramEmbedding
+
+    fixed = []
+    for name, module in model.named_modules():
+        if not isinstance(module, Qwen4ExpTextNGramEmbedding):
+            continue
+        weight = module.ngram_embedding.weight
+        if weight is not None and weight.is_floating_point() and weight.dtype != torch.bfloat16:
+            module.ngram_embedding.weight.data = weight.data.to(torch.bfloat16)
+            fixed.append(f"{name} ({weight.dtype} -> torch.bfloat16)")
+    if fixed:
+        logger.warning(f"[fsdp_turbo] n-gram table dtype re-pinned after materialize: {fixed}")
+
+
+def _megatron_qwen4_exp_vision_rope_forward(
+    module: torch.nn.Module,
+    position_ids: torch.Tensor,
+    new_position_ids: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Use BF16 angle products and FP32 trig inputs, matching Megatron."""
+    if new_position_ids is not None:
+        position_ids = new_position_ids
+    angles = (position_ids.unsqueeze(-1) * module.inv_freq).flatten(1).float()
+    with torch.autocast(device_type=angles.device.type, enabled=False):
+        emb = torch.cat((angles, angles), dim=-1)
+        module._megatron_position_embeddings = (emb.cos(), emb.sin())
+    if new_position_ids is not None:
+        return module._megatron_position_embeddings
+    return angles
+
+
+def _make_megatron_qwen4_exp_vision_block_hook(rotary_pos_emb: torch.nn.Module) -> Callable:
+    def _hook(_module, args, kwargs):
+        kwargs["position_embeddings"] = rotary_pos_emb._megatron_position_embeddings
+        return args, kwargs
+
+    return _hook
+
+
+class _MegatronQwen4ExpRowParallelLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        input_: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        group,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(input_, weight, bias)
+        tp_rank = dist.get_rank(group=group)
+        shard_size = weight.shape[1] // dist.get_world_size(group=group)
+        input_shard = input_.narrow(-1, tp_rank * shard_size, shard_size)
+        weight_shard = weight.narrow(1, tp_rank * shard_size, shard_size)
+        output = torch.matmul(input_shard, weight_shard.t()).contiguous()
+        dist.all_reduce(output, op=dist.ReduceOp.SUM, group=group)
+        output = output + bias if bias is not None else output
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        input_, weight, bias = ctx.saved_tensors
+        grad_input = torch.matmul(grad_output, weight) if ctx.needs_input_grad[0] else None
+        grad_weight = None
+        if ctx.needs_input_grad[1]:
+            grad_weight = torch.matmul(
+                grad_output.reshape(-1, grad_output.shape[-1]).t(), input_.reshape(-1, input_.shape[-1])
+            )
+        grad_bias = grad_output.reshape(-1, grad_output.shape[-1]).sum(0) if bias is not None else None
+        return grad_input, grad_weight, grad_bias, None
+
+
+def _megatron_qwen4_exp_vision_row_parallel_forward(module: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+    return _MegatronQwen4ExpRowParallelLinear.apply(
+        input_,
+        module.weight,
+        module.bias,
+        module._megatron_tp_group,
+    )
+
+
+def _megatron_qwen4_exp_vision_column_parallel_forward(module: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+    """Match Megatron's per-TP-rank output-channel GEMM geometry."""
+    tp_size = dist.get_world_size(group=module._megatron_tp_group)
+    shard_size = module.weight.shape[0] // tp_size
+    outputs = []
+    for tp_rank in range(tp_size):
+        start = tp_rank * shard_size
+        weight_shard = module.weight.narrow(0, start, shard_size)
+        output = torch.matmul(input_, weight_shard.t())
+        if module.bias is not None:
+            output = output + module.bias.narrow(0, start, shard_size)
+        outputs.append(output)
+    return torch.cat(outputs, dim=-1)
+
+
+def _restore_qwen4_exp_nonpersistent_buffers(model: torch.nn.Module, device: str) -> None:
+    """Recompute rotary buffers discarded by meta construction/to_empty()."""
+    from fsdp_turbo.distributed.parallel_state import get_parallel_state
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+        Qwen4ExpTextRotaryEmbedding,
+        Qwen4ExpVisionModel,
+        Qwen4ExpVisionRotaryEmbedding,
+    )
+
+    restored = []
+    for name, module in model.named_modules():
+        if isinstance(module, Qwen4ExpTextRotaryEmbedding):
+            reference = Qwen4ExpTextRotaryEmbedding(module.config, device="cpu")
+        elif isinstance(module, Qwen4ExpVisionRotaryEmbedding):
+            if hasattr(module, "config"):
+                reference = Qwen4ExpVisionRotaryEmbedding(module.config)
+            else:
+                reference = Qwen4ExpVisionRotaryEmbedding(module.dim, module.theta)
+        else:
+            continue
+        for buffer_name, buffer in module.named_buffers(recurse=False):
+            source = getattr(reference, buffer_name, None)
+            if source is not None:
+                if isinstance(module, Qwen4ExpVisionRotaryEmbedding) and buffer_name == "inv_freq":
+                    buffer.data = source.to(device=buffer.device, dtype=torch.bfloat16)
+                elif (
+                    Envs.RELAX_SFT_ROPE_FP32
+                    and isinstance(module, Qwen4ExpTextRotaryEmbedding)
+                    and buffer_name in ("inv_freq", "original_inv_freq")
+                ):
+                    # Widening an already rounded BF16 buffer cannot recover
+                    # its frequencies. Rebuild from the FP32 reference instead.
+                    buffer.data = source.to(device=buffer.device, dtype=torch.float32)
+                else:
+                    buffer.data.copy_(source.to(dtype=buffer.dtype))
+        if isinstance(module, Qwen4ExpVisionRotaryEmbedding):
+            module.forward = types.MethodType(_megatron_qwen4_exp_vision_rope_forward, module)
+        # CPU offload keeps FSDP master params on CPU, but non-persistent
+        # compute buffers must follow position_ids onto the accelerator.
+        module.to(torch.device(device))
+        restored.append(name)
+    parallel_state = get_parallel_state()
+    from .data_parallel import vision_tensor_parallel_group
+
+    # FSDP ranks now consume different images. Reducing vision outputs over
+    # FSDP/arbitrary contiguous groups would mix unrelated samples together.
+    tp_group = vision_tensor_parallel_group(parallel_state)
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpVisionModel):
+            for block in module.blocks:
+                block.register_forward_pre_hook(
+                    _make_megatron_qwen4_exp_vision_block_hook(module.rotary_pos_emb), with_kwargs=True
+                )
+                if tp_group is not None:
+                    block.attn.proj._megatron_tp_group = tp_group
+                    block.attn.proj.forward = types.MethodType(
+                        _megatron_qwen4_exp_vision_row_parallel_forward, block.attn.proj
+                    )
+                    block.mlp.linear_fc1._megatron_tp_group = tp_group
+                    block.mlp.linear_fc1.forward = types.MethodType(
+                        _megatron_qwen4_exp_vision_column_parallel_forward, block.mlp.linear_fc1
+                    )
+                    block.mlp.linear_fc2._megatron_tp_group = tp_group
+                    block.mlp.linear_fc2.forward = types.MethodType(
+                        _megatron_qwen4_exp_vision_row_parallel_forward, block.mlp.linear_fc2
+                    )
+            if tp_group is not None:
+                module.merger.linear_fc2._megatron_tp_group = tp_group
+                module.merger.linear_fc2.forward = types.MethodType(
+                    _megatron_qwen4_exp_vision_row_parallel_forward, module.merger.linear_fc2
+                )
+    logger.info(f"[qwen4_exp] restored non-persistent rotary buffers on {len(restored)} modules")
+
+
+def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
+    """Build and wrap Qwen3.8-Flash-Next with fsdp_turbo's consolidated
+    modeling.
+
+    Nested parent/child ``apply_modules`` require post-order sharding so
+    children are sharded before parents.
+    """
+    from fsdp_turbo.fsdp_turbo import FSDPTurbo
+    from fsdp_turbo.models.qwen.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+    from fsdp_turbo.utils.model import convert_model_dtype, set_num_hidden_layers
+    from transformers import AutoConfig
+
+    model_path = args.hf_checkpoint
+    model_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+
+    for cfg in (
+        model_config,
+        getattr(model_config, "text_config", None),
+        getattr(model_config, "vision_config", None),
+    ):
+        if cfg is not None:
+            cfg._attn_implementation = "sdpa"
+
+    # Keep stock SDPA numerics in the vision tower under a dedicated registry name.
+    if model_config.vision_config is not None:
+        from transformers.integrations.sdpa_attention import sdpa_attention_forward as _orig_sdpa_attention
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as _ATTN_REGISTRY
+
+        def _vision_attention_local(*args, **kwargs):
+            return _orig_sdpa_attention(*args, **kwargs)
+
+        _ATTN_REGISTRY.register("sdpa_vision", _vision_attention_local)
+        model_config.vision_config._attn_implementation = "sdpa_vision"
+
+    set_num_hidden_layers(model_config, getattr(turbo_config.model, "num_hidden_layers", None))
+
+    text_cfg = getattr(model_config, "text_config", model_config)
+    vision_cfg = getattr(model_config, "vision_config", None)
+    ple_layer_ids = getattr(turbo_config.model, "ple_layer_ids", None)
+    if ple_layer_ids is not None:
+        text_cfg.ple_layer_ids = list(ple_layer_ids)
+        if not text_cfg.ple_layer_ids:
+            text_cfg.number_of_conv_states = 1
+        logger.info(f"[qwen4_exp] PLE layer override: {text_cfg.ple_layer_ids}")
+    text_cfg.gdn_implementation = "triton"
+    text_cfg.causal_conv1d_implementation = "triton"
+    text_cfg.qsa_implementation = "triton"
+    text_cfg.skip_gdn_recompute = True
+    text_cfg.skip_flash_attn_recompute = True
+    if vision_cfg is not None:
+        vision_cfg.skip_flash_attn_recompute = True
+    text_cfg.use_grouped_expert_matmul = True
+    text_cfg._experts_implementation = "eager"
+    model_config._experts_implementation = "eager"
+    # Start with an empty PLE table. VP materializes and shards it before wrapping;
+    # otherwise materialize frozen CPU weights after wrapping.
+    vp_enabled = getattr(turbo_config.distributed, "vp_plan", None) is not None
+    text_cfg.ple_embedding_on_cpu = True
+    text_cfg._ngram_hf_dir = model_path
+    # Allow functional and smoke tests to shrink the PLE table deterministically.
+    ngram_vocab_size_base = os.environ.get("NGRAM_VOCAB_SIZE_BASE", "").strip()
+    if ngram_vocab_size_base:
+        text_cfg.ngram_vocab_size_base = int(ngram_vocab_size_base)
+        if text_cfg.ngram_vocab_size_base <= 0:
+            raise ValueError(f"Invalid NGRAM_VOCAB_SIZE_BASE='{ngram_vocab_size_base}'.")
+    text_cfg.enable_chunk_loss = getattr(turbo_config.memory, "chunk_loss", False)
+    text_cfg.sft_chunk_rows = turbo_config.memory.chunk_loss_size if text_cfg.enable_chunk_loss else 0
+    text_cfg.enable_dynamic_chunk_loss = False
+    text_cfg.enable_ep_balance = False
+    text_cfg.max_dup_experts_num = 2
+    text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        if hasattr(turbo_config.model, _flag):
+            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
+
+    from .performance import attention_recompute_policy, configure_model, install_model_optimizations
+
+    performance_options = configure_model(turbo_config, text_cfg)
+    if not is_sft_mode(args) and (
+        performance_options.vision_load_balance
+        or performance_options.vision_frame_chunk_size
+        or performance_options.token_chunk_size
+        or performance_options.moe_implementation == "megamoe"
+    ):
+        raise ValueError("Vision balancing, token chunks and MegaMoE currently support SFT only")
+
+    # Build only the meta skeleton here.  Materializing a complete model in
+    # every rank before FSDP wrapping causes a ranks x full-model host-memory
+    # peak, especially with fp32 master weights.
+    with torch.device("meta"):
+        model = Qwen4ExpForConditionalGeneration(model_config)
+    if is_sft_mode(args):
+        router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
+        patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
+        logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
+    install_model_optimizations(model, turbo_config, performance_options)
+    convert_model_dtype(model, turbo_config.model.torch_dtype)
+
+    from fsdp_turbo.models.qwen.modeling_qwen4_exp import restore_ngram_integer_buffers
+
+    restore_ngram_integer_buffers(model)
+
+    _pin_fp_state_to_compute_dtype(model, turbo_config, torch_dtype)
+    _apply_param_freeze(model, args)
+    frozen_visual_replica = _exclude_frozen_visual_from_fsdp(model, turbo_config.distributed.fsdp_plan)
+
+    # Clear the default ParallelState created by from_pretrained so FSDPTurbo uses the real plan.
+    from fsdp_turbo.distributed.parallel_state import ParallelState, Singleton
+
+    Singleton._instances.pop(ParallelState, None)
+
+    from fsdp_turbo.distributed.fully_shard_parallel import fully_shard_parallel as _fsp
+
+    _orig_get_fsdp_modules = _fsp.get_fsdp_modules
+
+    def _get_fsdp_modules_post_order(model, fsdp_plan, ignored_modules):
+        fsdp_modules = {}
+        for name, module in _fsp._post_order_traverse(model):
+            for pattern, plan in fsdp_plan.apply_modules.items():
+                if _fsp.module_name_match(pattern, name) and name not in ignored_modules:
+                    fsdp_modules.setdefault(module, {}).update(plan)
+        if not fsdp_modules:
+            raise RuntimeError(f"[FSDP2] No module named {list(fsdp_plan.apply_modules.keys())}.")
+        return fsdp_modules
+
+    _fsp.get_fsdp_modules = _get_fsdp_modules_post_order
+    try:
+        if vp_enabled:
+            # Materialize the trainable table before VP shards its local slice onto the accelerator.
+            from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
+
+            materialize_ngram_embedding_on_cpu(model, dtype=torch.bfloat16, hf_dir=model_path, freeze=False)
+        with attention_recompute_policy(turbo_config, performance_options):
+            turbo = FSDPTurbo(config=turbo_config, model=model)
+    finally:
+        _fsp.get_fsdp_modules = _orig_get_fsdp_modules
+
+    if performance_options.token_chunk_size:
+        from .performance_ops.token_chunks import initialize_token_distribution
+
+        initialize_token_distribution(turbo)
+    if performance_options.vision_load_balance:
+        from .performance_ops.vision import initialize_vision_distribution
+
+        initialize_vision_distribution(turbo)
+
+    # Materialize only the local DTensor shards, then fill them straight from
+    # safetensors slices.  Non-persistent buffers are absent from checkpoints
+    # and must be rebuilt after to_empty().
+    turbo.model.to_empty(device="cpu")
+    _restore_qwen4_exp_nonpersistent_buffers(turbo.model, device="npu")
+    load_qwen4_exp_weights_sharded(turbo.model, model_path)
+    restore_ngram_integer_buffers(turbo.model)
+    # The large ngram table stays on its configured CPU/VP path; only the small
+    # hashing buffers participate in NPU integer arithmetic.  Restore them
+    # after checkpoint loading so config-derived values cannot be overwritten.
+    ngram_hash_buffer_names = {"layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"}
+    for name, buffer in turbo.model.named_buffers():
+        if name.rsplit(".", 1)[-1] in ngram_hash_buffer_names:
+            buffer.data = buffer.data.to(torch.device("npu"))
+    _pin_fp_state_to_compute_dtype(turbo.model, turbo_config, torch_dtype)
+    # FSDP CPU offload requires master params to stay on CPU through lazy init;
+    # the param group moves them to the compute device during forward.  Without
+    # offload, mirror the dsv4 meta-loading path and materialize on NPU now.
+    if not getattr(turbo_config.distributed.fsdp_plan, "cpu_offload", False):
+        turbo.model.to(torch.device("npu"))
+
+    if frozen_visual_replica:
+        _materialize_frozen_visual(turbo.model, turbo_config.distributed.fsdp_plan, torch_dtype)
+
+    # Without VP, materialize frozen tables after model weights leave CPU memory.
+    if not vp_enabled:
+        from fsdp_turbo.models.qwen.modeling_qwen4_exp import materialize_ngram_embedding_on_cpu
+
+        materialize_ngram_embedding_on_cpu(turbo, dtype=torch.bfloat16, hf_dir=model_path, freeze=True)
+        _pin_ngram_tables_to_bf16(turbo)
+
+    logger.info("[qwen4_exp] meta model materialized with local shards and wrapped by FSDPTurbo")
+    return turbo
+
+
+def _install_fused_moe_dispatcher(model: torch.nn.Module, turbo_config, hf_config) -> int:
+    """Bind the lean fused NPU MoE compute path for ``expert_parallel_size=1``.
+
+    Avoid unnecessary ep>1 dispatch collectives and host syncs while keeping
+    expert parameters FSDP-sharded under their original HF names.
+    """
+    distributed = turbo_config.distributed
+    ep_plan = getattr(distributed, "ep_plan", None)
+    if ep_plan is None or int(getattr(distributed, "expert_parallel_size", 1) or 1) != 1:
+        return 0
+    if not ep_plan.apply_modules or ep_plan.dispatcher not in ("fused", "eager"):
+        return 0
+
+    try:
+        import torch_npu  # noqa: F401 — the fused kernels are NPU-only
+        from fsdp_turbo.ops.moe import permute, unpermute
+        from fsdp_turbo.ops.npu.grouped_matmul import GroupedMatmul
+        from fsdp_turbo.utils.str_match import module_name_match
+        from torch.distributed.tensor import DTensor
+    except ImportError as exc:
+        raise RuntimeError(
+            f"distributed.ep_plan.dispatcher={ep_plan.dispatcher!r} needs the fsdp_turbo fused MoE "
+            f"kernels (NPU), which are unavailable: {exc}. Remove distributed.ep_plan from the "
+            "turbo config to fall back to the transformers reference MoE path (very slow on NPU)."
+        ) from exc
+
+    num_experts = 0
+    for cfg in (hf_config, getattr(hf_config, "text_config", None)):
+        num_experts = int(getattr(cfg, "num_experts", 0) or 0)
+        if num_experts:
+            break
+
+    def _ep1_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+        gate_up = self.gate_up_proj.to_local() if isinstance(self.gate_up_proj, DTensor) else self.gate_up_proj
+        down = self.down_proj.to_local() if isinstance(self.down_proj, DTensor) else self.down_proj
+
+        shape = hidden_states.shape
+        x = hidden_states.reshape(-1, shape[-1])
+
+        # Derive on-device grouped-GEMM row counts from the expert weight stack.
+        num_experts = gate_up.shape[0]
+        counts = torch.histc(top_k_index, bins=num_experts, min=0, max=num_experts).long()
+
+        permuted, sort_indices = permute(x, top_k_index)
+        fc1 = GroupedMatmul.apply(permuted, gate_up, None, counts, 1)
+        gate, up = fc1.chunk(2, dim=-1)
+        act = torch.nn.functional.silu(gate) * up
+        y = GroupedMatmul.apply(act, down, None, counts, 1)
+        out = unpermute(y, sort_indices, top_k_weights)
+        return out.view(*shape)
+
+    installed = 0
+    matched_total = 0
+    for name, module in model.named_modules():
+        if not any(module_name_match(pattern, name) for pattern in ep_plan.apply_modules):
+            continue
+        total = int(getattr(module, "num_experts", 0) or 0)
+        if not total:
+            try:
+                total = len(module)
+            except TypeError:
+                total = 0
+        total = total or num_experts
+        if not total:
+            raise RuntimeError(
+                f"Cannot determine the expert count for module {name!r}; set num_experts on the "
+                "module/hf config or remove distributed.ep_plan from the turbo config."
+            )
+        if not hasattr(module, "num_experts"):
+            module.num_experts = total
+        module.forward = types.MethodType(_ep1_experts_forward, module)
+        installed += 1
+        matched_total = total
+
+    if installed:
+        logger.info(
+            f"[fsdp_turbo] lean ep=1 fused MoE bound on {installed} experts modules "
+            f"(experts/module={matched_total}): npu token permute -> packed npu_grouped_matmul "
+            f"-> silu*up -> npu_grouped_matmul -> npu token unpermute; no A2A dispatch machinery"
+        )
+    else:
+        logger.warning(
+            f"[fsdp_turbo] ep_plan.apply_modules matched no modules "
+            f"(patterns={ep_plan.apply_modules}); MoE stays on the transformers reference path."
+        )
+    return installed
+
+
+def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Module:
+    """Build the configured model and wrap it with FSDPTurbo."""
+    from fsdp_turbo.fsdp_turbo import FSDPTurbo
+
+    # Preserve a torch.dtype from the YAML loader; string-mapping it would incorrectly hit the bf16 fallback.
+    raw_dtype = turbo_config.model.torch_dtype
+    if isinstance(raw_dtype, torch.dtype):
+        torch_dtype = raw_dtype
+    else:
+        dtype_map = {
+            "bf16": torch.bfloat16,
+            "fp32": torch.float32,
+            "fp16": torch.float16,
+            "float32": torch.float32,
+        }
+        torch_dtype = dtype_map.get(str(raw_dtype).lower(), torch.bfloat16)
+    logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
+    if _is_qwen4_exp(hf_config):
+        turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
+    elif _is_deepseek_v4(hf_config):
+        # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
+        # model cannot be moved to the accelerator before FSDP sharding.
+        # Keep it on CPU through the FSDP wrap; only the local shards
+        # (≈4.2 GiB/rank) are moved to the NPU right after the wrap.
+        model = load_deepseek_v4_model(args.hf_checkpoint, torch_dtype, move_to_device=False)
+        _apply_param_freeze(model, args)
+        turbo = FSDPTurbo(config=turbo_config, model=model)
+        # Meta-deferred random-init build (5L/256E): the skeleton was built
+        # on meta device and FSDP/EP-wrapped without materializing, so here
+        # only the local shards (a few GiB/rank) are allocated and filled
+        # with the stock official init rules — no full-model host build.
+        if getattr(model, "_built_on_meta", False):
+            from fsdp_turbo.models.deepseek.deepseek_v4 import (
+                materialize_deepseek_v4_model,
+            )
+
+            turbo.model.to_empty(device="cpu")
+            materialize_deepseek_v4_model(turbo.model)
+            if getattr(model, "_weights_path", None):
+                # real weights: fill the local shards directly (no full
+                # 67 GiB CPU build + whole-model pad_load). Per-rank IO is
+                # the local expert block + a few GiB of shared params.
+                load_deepseek_v4_weights_sharded(
+                    turbo.model,
+                    model._weights_path,
+                    model_config=getattr(model, "_weights_config", None),
+                )
+        turbo.model.to(torch.device("cuda" if torch.cuda.is_available() else "npu"))
+    else:
+        model = load_hf_model(args.hf_checkpoint, torch_dtype)
+        _apply_param_freeze(model, args)
+        turbo = FSDPTurbo(config=turbo_config, model=model)
+
+    return turbo
