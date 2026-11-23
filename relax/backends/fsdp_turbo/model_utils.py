@@ -1778,6 +1778,9 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     text_cfg.enable_ep_balance = False
     text_cfg.max_dup_experts_num = 2
     text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
+    for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
+        if hasattr(turbo_config.model, _flag):
+            setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
 
     from .performance import attention_recompute_policy, configure_model, install_model_optimizations
 
