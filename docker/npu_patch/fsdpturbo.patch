@@ -220,7 +220,7 @@ index 0000000..c1a3ea2
 +        token_nll = selected_nll.new_zeros(flat_targets.shape).index_copy(0, indices, selected_nll[:indices.numel()])
 +        return token_nll.reshape_as(targets)
 diff --git a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
-index 5d34e59..4efddf9 100644
+index 5d34e59..09d4f57 100644
 --- a/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 +++ b/fsdp_turbo/models/qwen/modeling_qwen4_exp.py
 @@ -46,6 +46,7 @@ Overrides, by concern:
@@ -328,7 +328,7 @@ index 5d34e59..4efddf9 100644
          self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
          self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
          self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
-@@ -652,13 +672,43 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
+@@ -652,13 +672,68 @@ class Qwen4ExpTextModel(HFQwen4ExpTextModel):
  
  
  class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
@@ -363,6 +363,31 @@ index 5d34e59..4efddf9 100644
 +            self.hyper_connection_mixer = hyper_connection_mixer_cls(config, use_combine=False)
 +        else:
 +            self.hyper_connection_mixer = None
++
++    @staticmethod
++    def _roll_position_frame(position_ids, shifts, cu_seqlens):
++        """Roll MRoPE position ids into the MTP depth's shifted token frame.
++
++        MindSpeed-Bridge parity (``_roll_rotary_pos_emb``, shifts=-layer_number):
++        after the per-depth token shift, slot ``i`` must carry the position of
++        the token now occupying it, otherwise RoPE silently misaligns for
++        multimodal-rope models. Uses the same ``shift_tensor`` primitive (and
++        ``cu_seqlens``) as the token shift so positions stay frame-locked;
++        wrapped tail slots hold masked tokens (labels are -100 there), so
++        their filled positions never reach the loss. ``None`` skips the roll,
++        matching Megatron's None guard.
++        """
++        if position_ids is None:
++            return None
++        if cu_seqlens is None or position_ids.ndim <= 2:
++            return shift_tensor(position_ids, shifts=shifts, fill_value=0, cu_seqlens=cu_seqlens)
++        return torch.stack(
++            [
++                shift_tensor(plane, shifts=shifts, fill_value=0, cu_seqlens=cu_seqlens)
++                for plane in position_ids
++            ],
++            dim=0,
++        )
  
      def forward(  # pylint: disable=arguments-differ
          self,
@@ -373,7 +398,7 @@ index 5d34e59..4efddf9 100644
          attention_mask: torch.Tensor | None = None,
          position_ids: torch.LongTensor | None = None,
          past_key_values: Cache | None = None,
-@@ -672,7 +722,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -672,7 +747,14 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
          logits_to_keep: int | torch.Tensor = 0,
          **kwargs: Unpack[TransformersKwargs],
      ) -> list[torch.Tensor] | None:
@@ -389,7 +414,7 @@ index 5d34e59..4efddf9 100644
          if input_ids is None or labels is None:
              return None
          if not self.layers:
-@@ -684,7 +741,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -684,7 +766,7 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
              avg_per_step_token_num = getattr(loss_function, "avg_per_step_token_num", None)
              if avg_per_step_token_num is None:
                  raise KeyError("per_token_loss must use PrefetchGradAccDataLoader")
@@ -398,7 +423,7 @@ index 5d34e59..4efddf9 100644
              global_avg_num_tokens = avg_per_step_token_num.detach().clone()
              torch.distributed.all_reduce(global_avg_num_tokens, op=torch.distributed.ReduceOp.AVG)
  
-@@ -693,8 +750,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -693,8 +775,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
          cp_group = ps.get_cp_group() if cp_enabled else None
          cp_size = ps.get_cp_group_size() if cp_enabled else 1
          use_cp = cp_size > 1
@@ -407,7 +432,25 @@ index 5d34e59..4efddf9 100644
          compress_ratio = int(getattr(self.config, "indexer_compress_ratio", 1) or 1)
          pad_multiple = cp_size * compress_ratio
          use_packing = "cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None
-@@ -720,26 +775,15 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -710,36 +790,33 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+ 
+         original_length = input_ids.size(1)
+         original_position_ids = position_ids
++        mtp_token_counts = None
+         original_attention_mask = attention_mask
+         for _mtp_step in range(self.config.mtp_num_layers):
+             input_ids = input_ids[:, :original_length]
+             labels = labels[:, :original_length]
+-            position_ids = original_position_ids
++            position_ids = self._roll_position_frame(
++                original_position_ids, -(_mtp_step + 1), cu_seqlens
++            )
+             attention_mask = original_attention_mask
++            # Megatron parity: MTP trains only the MTP head — cut the backbone
++            # and cross-depth gradient chain (bridge: "not the embedding rows
++            # or the backbone") before the per-depth projections.
++            hidden_states = hidden_states.detach()
+             decoder_layer = self.layers[0]
              input_ids = shift_tensor(input_ids, cu_seqlens=cu_seqlens)
              labels = shift_tensor(labels, fill_value=-100, cu_seqlens=cu_seqlens)
              if cu_seqlens is not None:
@@ -430,7 +473,9 @@ index 5d34e59..4efddf9 100644
 +                    mtp_loss_mask = shift_tensor(mtp_loss_mask, fill_value=False, cu_seqlens=cu_seqlens)
              local_embed = use_cp and getattr(self.config, "mtp_local_embedding", True)
              if not local_embed:
-                 inputs_embeds = embed_tokens(input_ids)
+-                inputs_embeds = embed_tokens(input_ids)
++                # Megatron parity: detaches the embedding lookup for MTP.
++                inputs_embeds = embed_tokens(input_ids).detach()
  
 -            # _prepare_position_ids reads only [batch, sequence, device], so
 -            # the ids stand in for the embeds and both paths share one
@@ -438,7 +483,7 @@ index 5d34e59..4efddf9 100644
              position_ids, text_position_ids, cache_position = self._prepare_position_ids(
                  position_ids, input_ids, past_key_values, cache_position
              )
-@@ -761,19 +805,18 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -761,19 +838,18 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                          position_ids = F.pad(position_ids, (0, _pad_len), value=0)
                      if labels is not None:
                          labels = F.pad(labels, (0, _pad_len), value=-100)
@@ -464,7 +509,7 @@ index 5d34e59..4efddf9 100644
                  if attention_mask is None:
                      attention_mask = (
                          torch.arange(_mtp_pre_pad_len + _pad_len, device=input_ids.device)[None, :] < _mtp_pre_pad_len
-@@ -794,8 +837,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -794,25 +870,20 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                      generated = _generate_ulysses_cu_seqlen_params(text_position_ids)
                      if generated is not None:
                          kwargs["cu_seqlens"] = generated.squeeze(0).to(device=input_ids.device, dtype=torch.long)
@@ -473,9 +518,11 @@ index 5d34e59..4efddf9 100644
                  split_sizes = _cal_split_sizes((input_ids if local_embed else inputs_embeds).size(1), cp_size)
                  position_ids = split_tensor_to_group(position_ids, cp_group, dim=2)
                  text_position_ids = split_tensor_to_group(text_position_ids, cp_group, dim=1)
-@@ -803,16 +844,12 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                 if local_embed:
                      local_ids = split_tensor_to_group(input_ids, cp_group, dim=1)
-                     inputs_embeds = embed_tokens(local_ids)
+-                    inputs_embeds = embed_tokens(local_ids)
++                    # Megatron parity: detaches the embedding lookup for MTP.
++                    inputs_embeds = embed_tokens(local_ids).detach()
                      if _pad_len > 0:
 -                        # Replicate the legacy pad-after-embedding zeros:
 -                        # rows at or beyond the pre-pad length are fake.
@@ -490,7 +537,7 @@ index 5d34e59..4efddf9 100644
                      inputs_embeds = (
                          _split_forward_gather_backward(
                              inputs_embeds.transpose(0, 1).contiguous(), cp_group, dim=0, split_sizes=split_sizes
-@@ -821,19 +858,26 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -821,19 +892,26 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                          .contiguous()
                      )
  
@@ -528,7 +575,7 @@ index 5d34e59..4efddf9 100644
  
              hidden_states = decoder_layer(
                  hidden_states,
-@@ -846,32 +890,30 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+@@ -846,32 +924,38 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
                  **kwargs,
              )
  
@@ -546,42 +593,85 @@ index 5d34e59..4efddf9 100644
 +                if self.hyper_connection_mixer is not None else hidden_states
 +            )
  
++            head_kwargs = {"detach_weight": True} if getattr(
++                output_layer, "supports_mtp_detach_weight", False
++            ) else {}
              if getattr(self.config, "enable_chunk_loss", False) or getattr(
                  self.config, "enable_dynamic_chunk_loss", False
              ):
 -                mtp_loss = output_layer(hidden_states[:, slice_indices, :], loss_function, labels)
-+                mtp_loss = output_layer(head_states[:, slice_indices, :], loss_function, labels)
++                mtp_loss = output_layer(
++                    head_states[:, slice_indices, :], loss_function, labels, **head_kwargs
++                )
              else:
 -                mtp_logits = output_layer(hidden_states[:, slice_indices, :])
-+                mtp_logits = output_layer(head_states[:, slice_indices, :])
++                mtp_logits = output_layer(head_states[:, slice_indices, :], **head_kwargs)
                  if labels is not None:
 -                    mtp_loss = loss_function(mtp_logits, labels, vocab_size=self.config.vocab_size)
++                    num_items = labels[..., 1:].ne(-100).sum().clamp_min(1)
 +                    loss_kwargs = {} if calculate_per_token_loss else {
-+                        "num_items_in_batch": labels[..., 1:].ne(-100).sum().clamp_min(1)
++                        "num_items_in_batch": num_items
 +                    }
 +                    mtp_loss = loss_function(
 +                        mtp_logits, labels, vocab_size=self.config.vocab_size, **loss_kwargs
 +                    )
                  else:
++                    num_items = None
                      mtp_loss = None
  
              if all_mtp_loss is None:
                  all_mtp_loss = []
++                mtp_token_counts = []
              if calculate_per_token_loss:
 -                # The MTP loss function returns the local loss sum. Match
 -                # Megatron's N/M correction, then use the main loss denominator D.
                  mtp_labels = shift_tensor(labels, shifts=-1, dims=-1, fill_value=-100)
                  mtp_num_tokens = (mtp_labels > -1).sum().clamp(min=1)
                  mtp_loss = _MTPPerTokenLoss.apply(
-@@ -889,7 +931,6 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
-                 all_mtp_loss[i] = all_mtp_loss[i].sum() / cp_group_size
+@@ -880,16 +964,38 @@ class Qwen4ExpMultiTokenPredictionBlock(MultiTokenPredictionBlock):
+                     mtp_num_tokens,
+                     global_avg_num_tokens.clamp(min=1),
+                 )
++                depth_token_count = mtp_num_tokens
++            else:
++                depth_token_count = num_items
+             all_mtp_loss.append(mtp_loss)
++            mtp_token_counts.append(depth_token_count)
+ 
+-        if all_mtp_loss is not None and use_cp and not getattr(self.config, "enable_chunk_loss", False):
++        if all_mtp_loss is not None and use_cp and not (
++            getattr(self.config, "enable_chunk_loss", False)
++            or getattr(self.config, "enable_dynamic_chunk_loss", False)
++        ):
+             cp_group_size = ps.get_cp_group_size()
+             for i in range(len(all_mtp_loss)):
+-                all_mtp_loss[i] = _gather_forward_split_backward(all_mtp_loss[i].unsqueeze(0), ps.get_cp_group(), dim=0)
+-                all_mtp_loss[i] = all_mtp_loss[i].sum() / cp_group_size
++                if all_mtp_loss[i] is None:
++                    continue
++                if calculate_per_token_loss:
++                    # _MTPPerTokenLoss already embeds the global token budget
++                    # (Megatron per-token semantics); keep the plain CP average.
++                    gathered = _gather_forward_split_backward(
++                        all_mtp_loss[i].unsqueeze(0), ps.get_cp_group(), dim=0
++                    )
++                    all_mtp_loss[i] = gathered.sum() / cp_group_size
++                    continue
++                # Megatron parity: token-weighted global mean instead of a rank
++                # average, so uneven CP shards contribute by token mass.
++                local_count = mtp_token_counts[i]
++                global_count = local_count.clone()
++                dist.all_reduce(global_count, op=dist.ReduceOp.SUM, group=ps.get_cp_group())
++                local_sum = all_mtp_loss[i] * local_count
++                gathered = _gather_forward_split_backward(local_sum.unsqueeze(0), ps.get_cp_group(), dim=0)
++                all_mtp_loss[i] = gathered.sum() / global_count.clamp(min=1)
          return all_mtp_loss
  
 -
  class Qwen4ExpModel(HFQwen4ExpModel):
      """Multimodal wrapper with the post-fusion block-aligned CP forward and fused language model.
  
-@@ -975,6 +1016,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -975,6 +1081,13 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  mm_token_type_ids=mm_token_type_ids,
              )
  
@@ -595,7 +685,7 @@ index 5d34e59..4efddf9 100644
          if cp_size > 1:
              if not any(
                  getattr(module.forward, "_qwen4_qsa_ulysses", False) for module in self.language_model.modules()
-@@ -983,6 +1031,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -983,6 +1096,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
              # Keep the global validity mask lightweight. The dedicated QSA forward
              # gathers only compressed block keys and the selected-token KV; passing
              # a mapping also prevents Transformers from constructing a local S^2 mask.
@@ -603,7 +693,7 @@ index 5d34e59..4efddf9 100644
              full_validity = attention_mask
              if full_validity is None:
                  full_validity = torch.ones(inputs_embeds.shape[:2], dtype=torch.bool, device=inputs_embeds.device)
-@@ -1003,6 +1052,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
+@@ -1003,6 +1117,7 @@ class Qwen4ExpModel(HFQwen4ExpModel):
                  group=cp_group,
              )
              attention_mask = {
@@ -611,7 +701,64 @@ index 5d34e59..4efddf9 100644
                  "full_attention": full_validity,
                  "linear_attention": attention_mask,
              }
-@@ -1128,7 +1178,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1062,6 +1177,9 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+     """
+ 
+     _fsdp_turbo_chunk_loss_head = True
++    # MTP callers probe this to pass ``detach_weight=True`` (Megatron parity:
++    # the output layer weights receive no MTP gradients).
++    supports_mtp_detach_weight = True
+ 
+     def __init__(self, hidden_size: int, vocab_size: int, kernel: Callable, loss_forward: Callable) -> None:
+         super().__init__(hidden_size, vocab_size, bias=False)
+@@ -1076,6 +1194,7 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+         *,
+         chunk_loss_labels: torch.Tensor | None = None,
+         chunk_loss_size: int = 512,
++        detach_weight: bool = False,
+     ) -> torch.Tensor:
+         """Return logits, a local main-loss sum, or a globally normalized MTP loss."""
+         group = None
+@@ -1100,12 +1219,37 @@ class Qwen4ExpChunkedLMHead(nn.Linear):
+             {"shift_labels": label_chunk, "alpha": alpha, "reduction": "sum", "ignore_index": -100}
+             for label_chunk in torch.split(aligned_labels, chunk_loss_size, dim=1)
+         ]
+-        result = self.kernel(inputs, self.weight, self.bias, self.loss_forward, loss_kwargs, chunk_loss_size)
++        # Detaching inside forward keeps FSDP's unshard/reduce-scatter hooks on
++        # ``self`` intact — the weight is already gathered at this point, unlike
++        # ``torch.func.functional_call`` which would bypass the hooks and see
++        # raw DTensor shards.
++        weight = self.weight.detach() if detach_weight else self.weight
++        result = self.kernel(inputs, weight, self.bias, self.loss_forward, loss_kwargs, chunk_loss_size)
+         if chunk_loss_labels is None and group is not None:
+             result = cp_all_reduce_forward_backward(result, group)
+         return result
+ 
+ 
++class Qwen4ExpMTPLMHead(nn.Linear):
++    """Plain LM head that can exclude its weights from MTP gradients.
++
++    Same ``detach_weight`` contract as ``Qwen4ExpChunkedLMHead`` for the
++    non-chunk path (Megatron detaches the output layer for MTP losses);
++    normal forward is untouched ``nn.Linear`` behavior.
++    """
++
++    supports_mtp_detach_weight = True
++
++    def forward(  # pylint: disable=arguments-renamed
++        self,
++        inputs: torch.Tensor,
++        detach_weight: bool = False,
++    ) -> torch.Tensor:
++        if detach_weight:
++            return F.linear(inputs, self.weight.detach(), self.bias)
++        return super().forward(inputs)
++
++
+ @register_model("qwen4_exp")
+ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+     """Qwen4ExpForConditionalGeneration with fused modules and MTP support.
+@@ -1128,7 +1272,14 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          self.model = Qwen4ExpModel(config)
          text_config = config.text_config
          self.enable_chunk_loss = getattr(text_config, "enable_chunk_loss", False)
@@ -627,7 +774,16 @@ index 5d34e59..4efddf9 100644
              # Do not pass Python callables through ``from_pretrained``.  Newer
              # Transformers versions forward unknown kwargs while constructing
              # the generation config, where a function cannot be JSON encoded.
-@@ -1266,6 +1323,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1144,7 +1295,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+                 text_config.hidden_size, text_config.vocab_size, chunk_loss_kernel, chunk_loss_forward
+             )
+         else:
+-            self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
++            self.lm_head = Qwen4ExpMTPLMHead(text_config.hidden_size, text_config.vocab_size, bias=False)
+         self.post_init()
+ 
+         text_config = getattr(config, "text_config", config)
+@@ -1266,6 +1417,7 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          past_key_values: Cache | None = None,
          inputs_embeds: torch.Tensor | None = None,
          labels: torch.LongTensor | None = None,
@@ -635,7 +791,7 @@ index 5d34e59..4efddf9 100644
          pixel_values: torch.Tensor | None = None,
          pixel_values_videos: torch.Tensor | None = None,
          image_grid_thw: torch.LongTensor | None = None,
-@@ -1275,13 +1333,36 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1275,13 +1427,36 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          **kwargs: Unpack[TransformersKwargs],
      ) -> Qwen4ExpCausalLMOutputWithPast | tuple:
          """Compute the main LM loss and optional MTP losses from one backbone pass."""
@@ -673,7 +829,7 @@ index 5d34e59..4efddf9 100644
              pixel_values=pixel_values,
              pixel_values_videos=pixel_values_videos,
              image_grid_thw=image_grid_thw,
-@@ -1290,28 +1371,13 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1290,28 +1465,13 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
              logits_to_keep=logits_to_keep,
          )
          self._last_mtp_loss = None
@@ -697,18 +853,18 @@ index 5d34e59..4efddf9 100644
 -                except (IndexError, KeyError, TypeError):
 -                    captured["last_hidden_state"] = None
 +        captured = {}
-+
-+        def capture_streams(module, inputs, output):
-+            captured["hidden_states"] = output if isinstance(output, torch.Tensor) else output[0]
  
 -        language_model = self.model.language_model
 -        handle = language_model.register_forward_hook(_capture_last_hs)
++        def capture_streams(module, inputs, output):
++            captured["hidden_states"] = output if isinstance(output, torch.Tensor) else output[0]
++
 +        # Capture the final decoder output before the terminal stream contraction.
 +        handle = self.model.language_model.layers[-1].register_forward_hook(capture_streams)
          try:
              result = self._forward_with_chunk_loss(**kwargs)
          finally:
-@@ -1325,26 +1391,18 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
+@@ -1325,26 +1485,18 @@ class Qwen4ExpForConditionalGeneration(HFQwen4ExpForConditionalGeneration):
          else:
              return result
  
@@ -719,10 +875,10 @@ index 5d34e59..4efddf9 100644
 -        # Prefer output.hidden_states[-1] (full all-layer tuple); fall back to
 -        # the hook-captured last_hidden_state when capture_outputs failed.
 -        hidden_states = output.hidden_states[-1] if output.hidden_states else None
+-        if hidden_states is None:
+-            hidden_states = captured["last_hidden_state"]
 +        hidden_states = captured.get("hidden_states")
          if hidden_states is None:
--            hidden_states = captured["last_hidden_state"]
--        if hidden_states is None:
 -            print_rank(
 -                logger.warning,
 -                "[MTP] hidden_states is None after forward; skipping MTP loss. "
@@ -740,7 +896,7 @@ index 5d34e59..4efddf9 100644
              attention_mask=kwargs.get("attention_mask"),
              position_ids=kwargs.get("position_ids"),
              past_key_values=output.past_key_values,
-@@ -1589,18 +1647,23 @@ def _share_ngram_table(module, group=None) -> None:
+@@ -1589,18 +1741,23 @@ def _share_ngram_table(module, group=None) -> None:
              print_rank(logger.warning, f"_share_ngram_table /dev/shm failed ({e})")
              shm_path_list = [None]
  
