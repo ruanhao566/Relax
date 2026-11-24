@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen3.8-Flash-Next full-layer GRPO with PLE and MTP, 8 nodes x 16 NPUs.
-# Set MASTER_ADDR, HOST_IP, POD_NAME, HCCL_SOCKET_IFNAME, HF_CHECKPOINT and PROMPT_SET.
+# Qwen3.8-Flash-Next full-layer GRPO on the OpenR1MM multimodal dataset, with PLE and MTP, 8 nodes x 16 NPUs.
+# Set MASTER_ADDR, HOST_IP, POD_NAME, HCCL_SOCKET_IFNAME, HF_CHECKPOINT and DATA_DIR.
 # Launch on each node, or submit on the head of an existing dedicated Ray cluster.
 
 set -ex
@@ -35,9 +35,11 @@ fi
 RAY_API_SERVER_ADDRESS="${RAY_API_SERVER_ADDRESS:-http://${MASTER_ADDR}:8265}"
 MODEL_DIR="${MODEL_DIR:-${HOME}/models}"
 HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR}/Qwen3.8-Flash-Next}"
-PROMPT_SET="${PROMPT_SET:?Set PROMPT_SET to the RL prompt JSONL file}"
+# OpenR1MM multimodal dataset: the same converted parquet as the Blackwell recipe.
+DATA_DIR="${DATA_DIR:?Set DATA_DIR to the OpenR1MM dataset root}"
+PROMPT_SET="${PROMPT_SET:-${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet}"
 TURBO_CONFIG="${TURBO_CONFIG:-${SCRIPT_DIR}/../../../configs/turbo_config/qwen3_8_flash_next_rl.yaml}"
-export PROJECT_NAME="${PROJECT_NAME:-Relax/rl/dapo-math}"
+export PROJECT_NAME="${PROJECT_NAME:-Relax/rl/openr1mm}"
 now=$(date "+%Y%m%d-%H%M%S")
 SUBMISSION_ID="${SUBMISSION_ID:-${EXP_NAME}-${now}}"
 LOG_FILE="${LOG_FILE:-${LOG_DIR}/${SUBMISSION_ID}.log}"
@@ -82,27 +84,55 @@ export RAY_DEDUP_LOGS=0
 export PYTHONUNBUFFERED=1
 export SGLANG_QSA_EXPAND_NATIVE_MIN_ROWS=1073741824
 export SGLANG_SKIP_FREEZE_GC=1
+# Megatron numerics parity for the training engine: FP32 router scores and
+# FP32 rotary frequencies (defaults are on; export so they reach Ray workers).
+export RELAX_SFT_ROUTER_FP32="${RELAX_SFT_ROUTER_FP32:-1}"
+export RELAX_SFT_ROPE_FP32="${RELAX_SFT_ROPE_FP32:-1}"
+# Match the Blackwell recipe: no VLM cache in the colocated rollout engines.
+export SGLANG_VLM_CACHE_SIZE_MB=0
 
+[ "${FREEZE_INDEXER_VISUAL:-1}" != "0" ] && FREEZE_PARITY_ARGS=(
+    --freeze-params-name-list \
+    "'(^|\.)self_attn\.indexer\.'" \
+    "'(^|\.)visual\.'" \
+    "'(^|\.)ngram_embedding\.'"
+)
 BACKEND_ARGS=(
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
     --max-tokens-per-gpu 2048 --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-1073741824}"
+    "${FREEZE_PARITY_ARGS[@]}"
 )
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"
     --load "${SAVE_DIR}/${EXP_NAME}" --save "${SAVE_DIR}/${EXP_NAME}"
-    --save-interval 2 --max-actor-ckpt-to-keep 2
+    --save-interval 100 --max-actor-ckpt-to-keep 2
 )
+# Match the Qwen3.5 OpenR1MM system prompt verbatim.
+SYSTEM_PROMPT="A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think><answer> answer here </answer>"
+
 ROLLOUT_ARGS=(
     --prompt-data "${PROMPT_SET}" --input-key prompt --label-key label
-    --apply-chat-template --rollout-shuffle --rm-type dapo --reward-key score
-    --num-rollout "${NUM_ROLLOUT:-2}"
+    --multimodal-keys '{"image":"image"}'
+    --apply-chat-template
+    --apply-chat-template-kwargs '{"enable_thinking":true,"reasoning_effort":"medium"}'
+    --system-prompt "${SYSTEM_PROMPT}"
+    --rollout-shuffle --rm-type openr1mm_accuracy_format
+    --num-rollout "${NUM_ROLLOUT:-1000}"
     --rollout-batch-size 32 --n-samples-per-prompt 4 --global-batch-size 128
     --rollout-max-prompt-len 1024 --rollout-max-response-len 256
     --rollout-max-context-len 2048 --rollout-temperature 1
+    --balance-data
 )
+
+# Mirror the Megatron GRPO recipe: recompute old log-probs on the training
+# engine (no --use-rollout-logprobs; it is mutually exclusive with --use-tis),
+# global token-mean loss, vanilla TIS + mismatch metrics, and frozen QSA
+# indexer / PLE tables.
 GRPO_ARGS=(
-    --advantage-estimator grpo --use-rollout-logprobs
+    --advantage-estimator grpo --calculate-per-token-loss
     --kl-coef 0 --entropy-coef 0 --eps-clip 0.2 --eps-clip-high 0.28
+    --use-tis --get-mismatch-metrics
+    --custom-tis-function-path relax.backends.fsdp_turbo.model_utils.vanilla_tis_function
 )
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 16
@@ -139,7 +169,7 @@ keys = (
     "HCCL_HOST_SOCKET_PORT_RANGE", "HCCL_NPU_SOCKET_PORT_RANGE", "TP_SOCKET_IFNAME",
     "ASCEND_COREDUMP_SIGNAL", "PYTORCH_NPU_ALLOC_CONF", "ACLNN_CACHE_LIMIT",
     "RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32", "STREAMS_PER_DEVICE", "ASCEND_USE_FIA",
-    "SGLANG_QSA_EXPAND_NATIVE_MIN_ROWS", "SGLANG_SKIP_FREEZE_GC",
+    "SGLANG_QSA_EXPAND_NATIVE_MIN_ROWS", "SGLANG_SKIP_FREEZE_GC", "SGLANG_VLM_CACHE_SIZE_MB",
 )
 env = {key: os.environ[key] for key in keys if key in os.environ}
 env["RAY_OVERRIDE_JOB_RUNTIME_ENV"] = "1"

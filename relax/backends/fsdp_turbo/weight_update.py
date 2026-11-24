@@ -59,15 +59,39 @@ def _serialize_payload(tensor_data: dict) -> str:
         torch.multiprocessing.set_sharing_strategy(prev_strategy)
 
 
+# SGLang engine parameter dtypes accepted by --sglang-dtype.
+_SGLANG_DTYPES = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def _sglang_param_dtype(args: Namespace) -> torch.dtype | None:
+    """Resolve the rollout engine's parameter dtype, if configured.
+
+    Master weights may be FP32 (Megatron-parity master dtype); engines load
+    BF16 by default, so IPC chunks must be cast before serialization.
+    """
+    name = str(getattr(args, "sglang_dtype", "") or "").lower()
+    return _SGLANG_DTYPES.get(name)
+
+
 def _iter_weight_chunks(
     named_params_getter: Callable[[], Iterable[tuple[str, torch.Tensor]]],
     buffer_size_bytes: int,
     device: torch.device,
+    target_dtype: torch.dtype | None = None,
 ):
     """Yield full-tensor chunks bounded by ``buffer_size_bytes``.
 
     ``full_tensor()`` is collective, so every rank must walk parameters in the
-    same deterministic order.
+    same deterministic order. Floating-point tensors are cast to
+    ``target_dtype`` (the rollout engine's parameter dtype) so FP32 master
+    weights sync as BF16; chunk sizing counts the cast bytes.
     """
     chunk: list[tuple[str, torch.Tensor]] = []
     chunk_bytes = 0
@@ -80,6 +104,8 @@ def _iter_weight_chunks(
             tensor = tensor.full_tensor()
         if tensor.device != device:
             tensor = tensor.to(device)
+        if target_dtype is not None and tensor.is_floating_point() and tensor.dtype != target_dtype:
+            tensor = tensor.to(target_dtype)
         tensor = tensor.contiguous()
         item_bytes = tensor.numel() * tensor.element_size()
         if chunk and chunk_bytes + item_bytes > buffer_size_bytes:
@@ -246,7 +272,9 @@ class FSDPTurboUpdateWeight:
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
         group_rank = dist.get_rank(self._ipc_gather_group) if self._ipc_gather_group is not None else -1
         chunks = chain(
-            _iter_weight_chunks(lambda: self.model.named_parameters(), buffer_size_bytes, device),
+            _iter_weight_chunks(
+                lambda: self.model.named_parameters(), buffer_size_bytes, device, _sglang_param_dtype(self.args)
+            ),
             _iter_ple_weight_chunks(
                 lambda: self.model.named_parameters(),
                 buffer_size_bytes,

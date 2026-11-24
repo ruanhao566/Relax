@@ -362,12 +362,24 @@ def compute_rollout_log_probs(
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
+    mm_inputs = rollout_data.get("multimodal_train_inputs")
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
         for microbatch in microbatches:
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-            token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            # Multimodal batches forward per-sample vision inputs alongside
+            # the token ids (SFT parity): without them the visual tower would
+            # see bare image placeholder tokens.
+            mm_kwargs = _collate_multimodal_inputs(
+                mm_inputs,
+                microbatch,
+                device,
+                preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+            )
+            token_log_probs = _forward_token_log_probs(
+                model, input_ids, attention_mask, temperature=temperature, **mm_kwargs
+            )
             for row, sample_index in enumerate(microbatch):
                 log_probs[sample_index] = _slice_response_log_probs(
                     token_log_probs,
@@ -420,6 +432,50 @@ def _vanilla_tis_function(
     return pg_loss * tis_weights, loss_masks, metrics
 
 
+# Public handle for --custom-tis-function-path (mirrors the Megatron script's
+# relax.backends.megatron.loss.vanilla_tis_function reference).
+vanilla_tis_function = _vanilla_tis_function
+
+
+def _rl_mtp_inputs(
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    rollout_data: Mapping[str, Any],
+    microbatch: Sequence[int],
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Build MTP labels and a supervision mask for a GRPO microbatch.
+
+    ``mtp_loss_mask[i]`` marks "predicting token ``i + 1`` is supervised" —
+    the same next-token frame as Megatron's ``full_loss_masks``: every
+    supervised response token is predicted from the previous position,
+    including the first response token from the last prompt position.
+    Returns ``(None, None)`` when the microbatch supervises no tokens, so the
+    MTP pass is skipped entirely.
+    """
+    total_lengths = rollout_data["total_lengths"]
+    response_lengths = rollout_data["response_lengths"]
+    loss_masks = rollout_data["loss_masks"]
+    labels = input_ids.masked_fill(~attention_mask.bool(), -100)
+    mask = torch.zeros_like(input_ids, dtype=torch.bool)
+    for row, sample_index in enumerate(microbatch):
+        total_length = int(total_lengths[sample_index])
+        response_length = int(response_lengths[sample_index])
+        start = total_length - response_length
+        if response_length < 1 or start < 1:
+            continue
+        response_mask = loss_masks[sample_index].to(device=device, dtype=torch.bool)
+        if response_mask.numel() != response_length:
+            raise ValueError(
+                f"loss_masks[{sample_index}] has {response_mask.numel()} entries "
+                f"but the response has {response_length} tokens"
+            )
+        mask[row, start - 1 : total_length - 1] = response_mask
+    if not mask.any():
+        return None, None
+    return labels, mask
+
+
 def grpo_microbatch_loss(
     model: torch.nn.Module,
     args,
@@ -429,6 +485,7 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
+    mtp_loss_scaling: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float], float]:
     """Compute GRPO clipped-surrogate loss for one microbatch.
 
@@ -449,11 +506,17 @@ def grpo_microbatch_loss(
     (``train_rollout_logprob_abs_diff`` and friends) are reported whenever
     rollout log-probs are available.
 
+    Positive ``mtp_loss_scaling`` mirrors Megatron's ``--enable-mtp-training``:
+    the draft head trains on the supervised response tokens (next-token
+    frame), its mean loss joins the step loss weighted by the same share as
+    the pg reduction, and the caller rebuilds ``train/mtp_loss`` from the
+    reported numerator/denominator sums.
+
     Returns ``(loss, micro_metrics, metric_scale)``. Except for ``pg_loss``
-    (the normalized loss scalar), metric values are per-microbatch sums over
-    samples (sample mode) or response tokens (per-token mode);
-    ``metric_scale`` is the step-level denominator reciprocal so the caller
-    can accumulate step fractions directly.
+    (the normalized loss scalar) and the raw MTP sums, metric values are
+    per-microbatch sums over samples (sample mode) or response tokens
+    (per-token mode); ``metric_scale`` is the step-level denominator
+    reciprocal so the caller can accumulate step fractions directly.
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
@@ -479,8 +542,26 @@ def grpo_microbatch_loss(
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+    # Multimodal batches forward per-sample vision inputs alongside the token
+    # ids (SFT parity); text-only rollouts produce no multimodal_train_inputs.
+    mm_kwargs = _collate_multimodal_inputs(
+        rollout_data.get("multimodal_train_inputs"),
+        microbatch,
+        device,
+        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+    )
+    mtp_labels = None
+    mtp_loss_mask = None
+    if mtp_loss_scaling:
+        mtp_labels, mtp_loss_mask = _rl_mtp_inputs(input_ids, attention_mask, rollout_data, microbatch, device)
     token_log_probs = _forward_token_log_probs(
-        model, input_ids, attention_mask, temperature=float(getattr(args, "rollout_temperature", 1.0))
+        model,
+        input_ids,
+        attention_mask,
+        temperature=float(getattr(args, "rollout_temperature", 1.0)),
+        labels=mtp_labels,
+        mtp_loss_mask=mtp_loss_mask,
+        **mm_kwargs,
     )
 
     clip_eps = float(getattr(args, "eps_clip", 0.2))
@@ -602,6 +683,23 @@ def grpo_microbatch_loss(
             metrics["train_rollout_prob_abs_diff"] = float(reduce_step(prob_diff, masks))
 
     metric_scale = 1.0 / max(step_denominator, 1.0)
+
+    if mtp_loss_scaling:
+        mtp_loss = _take_mtp_loss(model)
+        if mtp_loss is not None:
+            # Weight the mb MTP mean by the same share the pg reduction uses,
+            # so the accumulated step MTP term equals scaling * step mean.
+            mb_weight = float(sum(mask.sum().item() for mask in masks)) if per_token_loss else float(len(microbatch))
+            loss = loss + mtp_loss_scaling * mtp_loss * (mb_weight / max(step_denominator, 1.0))
+            metrics["mtp_loss"] = float(mtp_loss.detach().item())
+            metrics["mtp_numerator"] = metrics["mtp_loss"] * mb_weight
+            metrics["mtp_denominator"] = mb_weight
+        else:
+            # Keep the metric key set uniform across microbatches: zero
+            # supervision means a zero-weight MTP observation.
+            metrics["mtp_loss"] = 0.0
+            metrics["mtp_numerator"] = 0.0
+            metrics["mtp_denominator"] = 0.0
     return loss, metrics, metric_scale
 
 
@@ -1917,6 +2015,13 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     text_cfg.enable_ep_balance = False
     text_cfg.max_dup_experts_num = 2
     text_cfg.mtp_num_layers = int(getattr(turbo_config.model, "mtp_num_layers", 0) or 0)
+    if not is_sft_mode(args):
+        # RL forces Megatron's default --mtp-detach-paths (embedding/backbone/
+        # lm-head): the draft head trains on its own so the policy gradient
+        # stays untouched.
+        text_cfg.mtp_detach_embedding = True
+        text_cfg.mtp_detach_backbone = True
+        text_cfg.mtp_detach_lm_head = True
     for _flag in ("mtp_detach_embedding", "mtp_detach_backbone", "mtp_detach_lm_head"):
         if hasattr(turbo_config.model, _flag):
             setattr(text_cfg, _flag, bool(getattr(turbo_config.model, _flag)))
@@ -1937,10 +2042,11 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     # peak, especially with fp32 master weights.
     with torch.device("meta"):
         model = Qwen4ExpForConditionalGeneration(model_config)
-    if is_sft_mode(args):
-        router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
-        patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
-        logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
+    # RL needs the fp32 router as much as SFT: Megatron trains an FP32 router,
+    # and a BF16 one flips near-tie top-k expert routing during GRPO.
+    router_fp32 = Envs.RELAX_SFT_ROUTER_FP32
+    patched_routers = enable_qwen4_router_fp32(model) if router_fp32 else 0
+    logger.info(f"[qwen4_exp] router precision: fp32={router_fp32} patched_modules={patched_routers}")
     install_model_optimizations(model, turbo_config, performance_options)
     convert_model_dtype(model, turbo_config.model.torch_dtype)
 
