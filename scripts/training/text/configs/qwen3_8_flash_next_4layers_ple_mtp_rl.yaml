@@ -1,5 +1,8 @@
 model:
-  torch_dtype: bf16
+  # FP32 master weights (Megatron parity): the optimizer steps on FP32 sharded
+  # params while fsdp_plan.param_dtype=bf16 keeps compute in BF16. A bf16 master
+  # rounds most lr=1e-6-scale AdamW updates to zero.
+  torch_dtype: fp32
   num_hidden_layers: 4
   ple_layer_ids:
   - 2

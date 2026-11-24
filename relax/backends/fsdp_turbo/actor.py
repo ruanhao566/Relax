@@ -667,6 +667,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 device,
                 step_sample_count=mean_step_samples,
                 step_token_count=mean_step_tokens,
+                mtp_loss_scaling=self._mtp_loss_scaling,
             )
             loss.backward()
             if use_prof:
@@ -690,17 +691,33 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     logger.warning(f"[fsdp_turbo] trace gzip failed, kept raw json: {e}")
                 logger.info(f"[fsdp_turbo] NPU op-level profile exported to {trace_path}")
             for key, value in micro_metrics.items():
-                # pg_loss already carries the step denominator; other metrics are
-                # per-microbatch sums scaled into step fractions by metric_scale.
-                metrics[key] += value if key == "pg_loss" else value * metric_scale
+                # pg_loss already carries the step denominator; the raw MTP
+                # numerator/denominator sums are rebuilt into a step mean below;
+                # other metrics are per-microbatch sums scaled into step
+                # fractions by metric_scale.
+                if key == "pg_loss" or key in ("mtp_numerator", "mtp_denominator"):
+                    metrics[key] += value
+                else:
+                    metrics[key] += value * metric_scale
+        mtp_stats = None
+        if self._mtp_loss_scaling:
+            mtp_stats = torch.tensor(
+                [metrics.pop("mtp_numerator", 0.0), metrics.pop("mtp_denominator", 0.0)],
+                dtype=torch.float32,
+                device=device,
+            )
         if metrics:
             # Reduce every accumulated metric over the data group; the key set is
             # identical across microbatches because grpo_microbatch_loss reports
-            # them uniformly (TIS/mismatch metrics included when enabled).
+            # them uniformly (TIS/mismatch/MTP metrics included when enabled).
             reduced = torch.tensor(list(metrics.values()), dtype=torch.float32, device=device)
             dist.all_reduce(reduced, group=self.parallel_state.get_group("data"))
             for key, value in zip(metrics, reduced.tolist()):
                 metrics[key] = value / self._dp_size
+        if mtp_stats is not None:
+            # Data-group weighted step mean: Megatron parity for train/mtp_loss.
+            dist.all_reduce(mtp_stats, group=self.parallel_state.get_group("data"))
+            metrics["mtp_loss"] = float((mtp_stats[0] / mtp_stats[1].clamp(min=1)).item())
 
         return metrics
 
