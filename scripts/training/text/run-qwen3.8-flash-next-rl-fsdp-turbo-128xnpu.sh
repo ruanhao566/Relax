@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-# Qwen3.8-Flash-Next full-layer GRPO on the OpenR1MM multimodal dataset, with PLE and MTP, 8 nodes x 16 NPUs.
-# Set MASTER_ADDR, HOST_IP, POD_NAME, HCCL_SOCKET_IFNAME, HF_CHECKPOINT and DATA_DIR.
+# Qwen3.8-Flash-Next full-layer GRPO with frozen PLE, 8 nodes x 16 NPUs.
+# Set MASTER_ADDR, HOST_IP, POD_NAME, HCCL_SOCKET_IFNAME, HF_CHECKPOINT and DATA_DIR (or PROMPT_SET).
 # Launch on each node, or submit on the head of an existing dedicated Ray cluster.
 
 set -ex
@@ -23,8 +23,8 @@ export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:?Set HCCL_SOCKET_IFNAME to the i
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${HCCL_SOCKET_IFNAME}}"
 export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${HCCL_SOCKET_IFNAME}}"
 export RAY_TMPDIR="${RAY_TMPDIR:-/tmp}" RAY_NO_WAIT="${RAY_NO_WAIT:-1}"
-export USE_CLEARML="${USE_CLEARML:-0}" NUM_ROLLOUT="${NUM_ROLLOUT:-2}"
-export EXP_NAME="${EXP_NAME:-qwen3.8-flash-next-full-ple-mtp-128xnpu}"
+export USE_CLEARML="${USE_CLEARML:-0}" NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
+export EXP_NAME="${EXP_NAME:-qwen3.8-flash-next-full-openr1mm-128xnpu}"
 export SAVE_DIR="${SAVE_DIR:-${RELAX}/checkpoints}"
 export LOG_DIR="${LOG_DIR:-${RELAX}/log/turbo}"
 export MASTER_ADDR="${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}"
@@ -35,9 +35,7 @@ fi
 RAY_API_SERVER_ADDRESS="${RAY_API_SERVER_ADDRESS:-http://${MASTER_ADDR}:8265}"
 MODEL_DIR="${MODEL_DIR:-${HOME}/models}"
 HF_CHECKPOINT="${HF_CHECKPOINT:-${MODEL_DIR}/Qwen3.8-Flash-Next}"
-# OpenR1MM multimodal dataset: the same converted parquet as the Blackwell recipe.
-DATA_DIR="${DATA_DIR:?Set DATA_DIR to the OpenR1MM dataset root}"
-PROMPT_SET="${PROMPT_SET:-${DATA_DIR}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet}"
+PROMPT_SET="${PROMPT_SET:-${DATA_DIR:?Set DATA_DIR to the OpenR1MM dataset root}/multimodal-open-r1-8k-verified/data/train-00000-of-00001_converted_noextract.parquet}"
 TURBO_CONFIG="${TURBO_CONFIG:-${SCRIPT_DIR}/../../../configs/turbo_config/qwen3_8_flash_next_rl.yaml}"
 export PROJECT_NAME="${PROJECT_NAME:-Relax/rl/openr1mm}"
 now=$(date "+%Y%m%d-%H%M%S")
@@ -93,41 +91,52 @@ export SGLANG_VLM_CACHE_SIZE_MB=0
 
 [ "${FREEZE_INDEXER_VISUAL:-1}" != "0" ] && FREEZE_PARITY_ARGS=(
     --freeze-params-name-list \
-    "'(^|\.)self_attn\.indexer\.'" \
+    "'(^|\.)self_attn\.(compressor\.)?indexer\.'" \
     "'(^|\.)visual\.'" \
-    "'(^|\.)ngram_embedding\.'"
+    "'(^|\.)(ple|ngram_embedding)\.'"
 )
 BACKEND_ARGS=(
     --train-backend fsdp_turbo --turbo-config "${TURBO_CONFIG}"
-    --max-tokens-per-gpu 2048 --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-1073741824}"
+    --micro-batch-size 1 --use-dynamic-batch-size --max-tokens-per-gpu 16384 --update-weight-buffer-size "${UPDATE_WEIGHT_BUFFER_SIZE:-1073741824}"
     "${FREEZE_PARITY_ARGS[@]}"
 )
 CKPT_ARGS=(
     --hf-checkpoint "${HF_CHECKPOINT}"
     --load "${SAVE_DIR}/${EXP_NAME}" --save "${SAVE_DIR}/${EXP_NAME}"
-    --save-interval 100 --max-actor-ckpt-to-keep 2
+    --save-interval "${SAVE_INTERVAL:-100}" --max-actor-ckpt-to-keep 2
 )
-# Match the Qwen3.5 OpenR1MM system prompt verbatim.
 SYSTEM_PROMPT="A conversation between User and Assistant. The user asks a question, and the Assistant solves it. The assistant first thinks about the reasoning process in the mind and then provides the user with the answer. The reasoning process and answer are enclosed within <think> </think> and <answer> </answer> tags, respectively, i.e., <think> reasoning process here </think><answer> answer here </answer>"
 
 ROLLOUT_ARGS=(
-    --prompt-data "${PROMPT_SET}" --input-key prompt --label-key label
+    --prompt-data "${PROMPT_SET}"
+    --input-key prompt
+    --label-key label
     --multimodal-keys '{"image":"image"}'
     --apply-chat-template
+    # Qwen3.8's medium mode adds no extra reasoning instruction; retain the <think> prefix.
     --apply-chat-template-kwargs '{"enable_thinking":true,"reasoning_effort":"medium"}'
     --system-prompt "${SYSTEM_PROMPT}"
-    --rollout-shuffle --rm-type openr1mm_accuracy_format
-    --num-rollout "${NUM_ROLLOUT:-1000}"
-    --rollout-batch-size 32 --n-samples-per-prompt 4 --global-batch-size 128
-    --rollout-max-prompt-len 1024 --rollout-max-response-len 256
-    --rollout-max-context-len 2048 --rollout-temperature 1
+    --rollout-shuffle
+    --rm-type openr1mm_accuracy_format
+    --num-rollout "${NUM_ROLLOUT}"
+    --rollout-batch-size 64
+    --n-samples-per-prompt 8
+    --global-batch-size 512
+    --rollout-max-prompt-len 2048
+    --rollout-max-response-len 8192
+    --rollout-max-context-len 10240
+    --rollout-temperature 1.0
     --balance-data
 )
 
-# Mirror the Megatron GRPO recipe: recompute old log-probs on the training
-# engine (no --use-rollout-logprobs; it is mutually exclusive with --use-tis),
-# global token-mean loss, vanilla TIS + mismatch metrics, and frozen QSA
-# indexer / PLE tables.
+# DYNAMIC_FILTER=1 enables DAPO filtering and resamples until 64 groups remain.
+# Disabled by default because filtering increases rollout sampling time.
+if [ "${DYNAMIC_FILTER:-0}" = 1 ]; then
+    ROLLOUT_ARGS+=(
+        --dynamic-sampling-filter-path relax.engine.filters.dynamic_sampling_filters.check_reward_nonzero_std
+    )
+fi
+
 GRPO_ARGS=(
     --advantage-estimator grpo --calculate-per-token-loss
     --kl-coef 0 --entropy-coef 0 --eps-clip 0.2 --eps-clip-high 0.28
@@ -141,14 +150,10 @@ SGLANG_ARGS=(
     --sglang-json-model-override-args "${MODEL_OVERRIDE}"
     --sglang-load-format dummy
     --sglang-mem-fraction-static 0.35
-    --sglang-max-running-requests 8 --sglang-context-length 2048
+    --sglang-max-running-requests 8 --sglang-context-length 10240
     --sglang-chunked-prefill-size 2048 --sglang-max-prefill-tokens 2048
     --sglang-disable-radix-cache --sglang-disable-cuda-graph
     --sglang-pp-size 1 --sglang-dp-size 1 --sglang-ep-size 1
-    --sglang-speculative-algorithm EAGLE
-    --sglang-speculative-num-steps 1 --sglang-speculative-eagle-topk 1
-    --sglang-speculative-num-draft-tokens 2
-    --sglang-mamba-radix-cache-strategy extra_buffer
     --sglang-router-policy round_robin
 )
 WANDB_ARGS=()
@@ -169,6 +174,7 @@ keys = (
     "HCCL_HOST_SOCKET_PORT_RANGE", "HCCL_NPU_SOCKET_PORT_RANGE", "TP_SOCKET_IFNAME",
     "ASCEND_COREDUMP_SIGNAL", "PYTORCH_NPU_ALLOC_CONF", "ACLNN_CACHE_LIMIT",
     "RELAX_SFT_ROPE_FP32", "RELAX_SFT_ROUTER_FP32", "STREAMS_PER_DEVICE", "ASCEND_USE_FIA",
+    "ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH",
     "SGLANG_QSA_EXPAND_NATIVE_MIN_ROWS", "SGLANG_SKIP_FREEZE_GC", "SGLANG_VLM_CACHE_SIZE_MB",
 )
 env = {key: os.environ[key] for key in keys if key in os.environ}

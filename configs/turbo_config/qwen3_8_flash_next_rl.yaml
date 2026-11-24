@@ -6,12 +6,12 @@ model:
   num_hidden_layers: null
   ple_layer_ids:
   - 2
-  mtp_num_layers: 1
+  mtp_num_layers: 0
   mtp_loss_scaling_factor: 0.2
 optimizer:
   optimizer_type: AdamW
   lr: 1.0e-06
-  min_lr: 1.0e-06
+  min_lr: 1.0e-06 # Equal to lr for a constant schedule.
   lr_scheduler_type: CosineAnnealingLR
   warmup_ratio: 0.0
   weight_decay: 0.1
@@ -20,7 +20,7 @@ optimizer:
   adam_epsilon: 1.0e-08
   clip_grad: 1.0
 run:
-  seed: 42
+  seed: 1234
   max_steps: -1
   logging_steps: 1
 distributed:
