@@ -607,13 +607,20 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         from relax.algorithms import get_algorithm
 
         token_global = get_algorithm(self.args.advantage_estimator).advantage_normalization == "token_global"
+        per_token_loss = bool(getattr(self.args, "calculate_per_token_loss", False))
         mean_step_tokens = None
-        if token_global:
-            mean_step_tokens = self._mean_data_count(
-                sum(float(mask.sum()) for mask in rollout_data["loss_masks"]), device
-            )
-        # Recompute old-policy log-probs unless rollout log-probs are trusted.
-        if not self.args.use_rollout_logprobs:
+        if token_global or per_token_loss:
+            # Megatron parity for --calculate-per-token-loss: the loss normalizer is
+            # the global supervised-token count (averaged over the data group here,
+            # then restored by FSDP's gradient averaging), never the local count,
+            # so unequal token counts across data ranks keep the global token mean.
+            mask_sums = [mask.sum(dtype=torch.float32) for mask in rollout_data["loss_masks"]]
+            local_tokens = float(torch.stack(mask_sums).sum()) if mask_sums else 0.0
+            mean_step_tokens = self._mean_data_count(local_tokens, device)
+        # Recompute old-policy log-probs unless rollout log-probs are trusted;
+        # --get-mismatch-metrics forces the recompute so TIS and mismatch metrics
+        # compare the training engine against the rollout engine (Megatron parity).
+        if not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics:
             logger.info(
                 f"[fsdp_turbo] rollout={rollout_id}: recomputing old log-probs ({len(microbatches)} microbatches)"
             )
@@ -652,7 +659,7 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     experimental_config=experimental_config,
                 )
                 prof.__enter__()
-            loss, micro_metrics = grpo_microbatch_loss(
+            loss, micro_metrics, metric_scale = grpo_microbatch_loss(
                 self.turbo,
                 self.args,
                 rollout_data,
@@ -683,13 +690,17 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                     logger.warning(f"[fsdp_turbo] trace gzip failed, kept raw json: {e}")
                 logger.info(f"[fsdp_turbo] NPU op-level profile exported to {trace_path}")
             for key, value in micro_metrics.items():
-                weight = 1.0 if key == "pg_loss" else len(microbatch) / mean_step_samples
-                metrics[key] += value * weight
-        metric_names = ("pg_loss", "ratio_clipped_frac", "entropy")
-        reduced = torch.tensor([metrics[key] for key in metric_names], dtype=torch.float32, device=device)
-        dist.all_reduce(reduced, group=self.parallel_state.get_group("data"))
-        for key, value in zip(metric_names, reduced.tolist()):
-            metrics[key] = value / self._dp_size
+                # pg_loss already carries the step denominator; other metrics are
+                # per-microbatch sums scaled into step fractions by metric_scale.
+                metrics[key] += value if key == "pg_loss" else value * metric_scale
+        if metrics:
+            # Reduce every accumulated metric over the data group; the key set is
+            # identical across microbatches because grpo_microbatch_loss reports
+            # them uniformly (TIS/mismatch metrics included when enabled).
+            reduced = torch.tensor(list(metrics.values()), dtype=torch.float32, device=device)
+            dist.all_reduce(reduced, group=self.parallel_state.get_group("data"))
+            for key, value in zip(metrics, reduced.tolist()):
+                metrics[key] = value / self._dp_size
 
         return metrics
 

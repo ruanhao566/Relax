@@ -23,6 +23,7 @@ from relax.engine.sft.runtime import is_sft_mode
 from relax.utils.device import make_current_torch_device
 from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
+from relax.utils.misc import load_function
 from relax.utils.training.ppo_utils import compute_policy_loss
 
 
@@ -378,6 +379,47 @@ def compute_rollout_log_probs(
     return [lp for lp in log_probs if lp is not None]
 
 
+def _vanilla_tis_function(
+    args,
+    *,
+    pg_loss: torch.Tensor,
+    train_log_probs: list[torch.Tensor],
+    rollout_log_probs: list[torch.Tensor],
+    loss_masks: list[torch.Tensor],
+    **kwargs: Any,
+) -> tuple[torch.Tensor, list[torch.Tensor], dict[str, torch.Tensor]]:
+    """Truncated Importance Sampling with the Megatron ``vanilla_tis_function`` contract.
+
+    Weights are ``clamp(exp(train_logp - rollout_logp), tis_clip_low,
+    tis_clip)`` applied to the per-token policy loss; masks are returned
+    unchanged. Custom TIS/RS functions loaded via
+    ``--custom-tis-function-path`` share this call signature and may return
+    modified masks (rejection sampling); the caller keeps aggregating
+    metrics over the original masks.
+    """
+    rollout_log_probs = torch.cat(rollout_log_probs, dim=0)
+    train_log_probs = torch.cat(train_log_probs, dim=0)
+
+    log_ratio = train_log_probs - rollout_log_probs
+    tis = torch.exp(log_ratio)
+    tis_abs = (tis - 1).abs()
+    tis_weights = torch.clamp(
+        tis, min=float(getattr(args, "tis_clip_low", 0.0)), max=float(getattr(args, "tis_clip", 2.0))
+    )
+    tis_clipfrac = (tis_weights != tis).float()
+    # K3 KL ≈ E[exp(log_ratio) - log_ratio - 1]; direct KL = E[log π_rollout - log π_train].
+    mismatch_k3_kl = tis - log_ratio - 1
+    mismatch_kl = -log_ratio
+    metrics = {
+        "tis": tis.clone().detach(),
+        "tis_clipfrac": tis_clipfrac.clone().detach(),
+        "tis_abs": tis_abs.clone().detach(),
+        "mismatch_kl": mismatch_kl.clone().detach(),
+        "mismatch_k3_kl": mismatch_k3_kl.clone().detach(),
+    }
+    return pg_loss * tis_weights, loss_masks, metrics
+
+
 def grpo_microbatch_loss(
     model: torch.nn.Module,
     args,
@@ -387,18 +429,53 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
-) -> tuple[torch.Tensor, dict[str, float]]:
+) -> tuple[torch.Tensor, dict[str, float], float]:
     """Compute GRPO clipped-surrogate loss for one microbatch.
 
-    Accumulate per-sample masked token means over the complete step. The actor
-    supplies data-group-averaged sample/token counts for unequal ranks; absent
-    overrides, use the complete local batch rather than this microbatch.
+    Sample weighting (default) sums per-sample masked token means over the
+    complete step. Per-token weighting (``--calculate-per-token-loss`` or a
+    token-global estimator) divides the masked token sum by
+    ``step_token_count`` — the whole-step supervised-token count averaged over
+    the data group — so that, together with FSDP's gradient averaging, the
+    step gradient equals Megatron's global token mean under
+    ``calculate_per_token_loss``. The caller must always pass that
+    data-group-averaged count, never a local one.
+
+    ``--use-tis``/``--get-mismatch-metrics`` mirror the Megatron policy loss:
+    the per-token loss is reweighted by the TIS ratio between the training
+    engine's recomputed log-probs (``rollout_data["log_probs"]``) and the
+    rollout engine's log-probs, with modified masks driving the loss while
+    metrics aggregate over the original masks. Train/rollout mismatch metrics
+    (``train_rollout_logprob_abs_diff`` and friends) are reported whenever
+    rollout log-probs are available.
+
+    Returns ``(loss, micro_metrics, metric_scale)``. Except for ``pg_loss``
+    (the normalized loss scalar), metric values are per-microbatch sums over
+    samples (sample mode) or response tokens (per-token mode);
+    ``metric_scale`` is the step-level denominator reciprocal so the caller
+    can accumulate step fractions directly.
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
     loss_masks = rollout_data["loss_masks"]
     advantages = rollout_data["advantages"]
+
+    from relax.algorithms import get_algorithm
+
+    is_token_global = get_algorithm(args.advantage_estimator).advantage_normalization == "token_global"
+    per_token_loss = is_token_global or bool(getattr(args, "calculate_per_token_loss", False))
+
+    tis_active = bool(getattr(args, "use_tis", False) or getattr(args, "get_mismatch_metrics", False))
+    train_side_log_probs = rollout_data.get("log_probs")
+    rollout_log_probs = rollout_data.get("rollout_log_probs")
+    if tis_active:
+        if rollout_log_probs is None:
+            raise ValueError("--use-tis/--get-mismatch-metrics requires rollout_log_probs from the rollout engine")
+        if train_side_log_probs is None:
+            raise ValueError(
+                "TIS/mismatch metrics require the training-engine log-probs recomputed by compute_rollout_log_probs"
+            )
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
@@ -406,9 +483,23 @@ def grpo_microbatch_loss(
         model, input_ids, attention_mask, temperature=float(getattr(args, "rollout_temperature", 1.0))
     )
 
-    ratio_clipped_frac = 0.0
+    clip_eps = float(getattr(args, "eps_clip", 0.2))
+    high = getattr(args, "eps_clip_high", None)
+    high = clip_eps if high is None else float(high)
+    # The shared helper is torch.compile-decorated for CUDA. Its eager
+    # function keeps the same math without invoking CUDA Inductor on NPU.
+    loss_fn = compute_policy_loss
+    if token_log_probs.device.type in ("npu", "privateuseone"):
+        loss_fn = getattr(loss_fn, "_torchdynamo_orig_callable", loss_fn)
+
     pg_losses: list[torch.Tensor] = []
-    sampled_nlls: list[torch.Tensor] = []
+    clipped_flags: list[torch.Tensor] = []
+    new_logps: list[torch.Tensor] = []
+    old_logps: list[torch.Tensor] = []
+    masks: list[torch.Tensor] = []
+    train_side: list[torch.Tensor] = []
+    rollout_side: list[torch.Tensor] = []
+    response_sizes: list[int] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         response_length = int(response_lengths[sample_index])
@@ -417,14 +508,6 @@ def grpo_microbatch_loss(
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
 
-        clip_eps = float(getattr(args, "eps_clip", 0.2))
-        high = getattr(args, "eps_clip_high", None)
-        high = clip_eps if high is None else float(high)
-        # The shared helper is torch.compile-decorated for CUDA. Its eager
-        # function keeps the same math without invoking CUDA Inductor on NPU.
-        loss_fn = compute_policy_loss
-        if new_logp.device.type in ("npu", "privateuseone"):
-            loss_fn = getattr(loss_fn, "_torchdynamo_orig_callable", loss_fn)
         loss_per_token, clipped = loss_fn(
             old_logp - new_logp,
             adv.detach(),
@@ -432,38 +515,94 @@ def grpo_microbatch_loss(
             high,
             getattr(args, "eps_clip_c", None),
         )
-        with torch.no_grad():
-            ratio_clipped_frac += ((clipped * mask).sum() / mask.sum().clamp(min=1.0)).item() / len(microbatch)
-            sampled_nlls.append((-new_logp * mask).sum() / mask.sum().clamp(min=1.0))
+        pg_losses.append(loss_per_token)
+        clipped_flags.append(clipped)
+        new_logps.append(new_logp)
+        old_logps.append(old_logp)
+        masks.append(mask)
+        response_sizes.append(response_length)
+        if train_side_log_probs is not None:
+            train_side.append(train_side_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype))
+        else:
+            # --use-rollout-logprobs without the mismatch recompute: the fresh
+            # training forward is the train-side reference (Megatron fallback).
+            train_side.append(new_logp.detach())
+        if rollout_log_probs is not None:
+            rollout_row = rollout_log_probs[sample_index]
+            if rollout_row.numel() != response_length:
+                raise ValueError(
+                    f"rollout_log_probs[{sample_index}] has {rollout_row.numel()} entries "
+                    f"but the response has {response_length} tokens"
+                )
+            rollout_side.append(rollout_row.to(device=new_logp.device, dtype=new_logp.dtype))
 
-        pg_losses.append((loss_per_token * mask).sum() / mask.sum().clamp(min=1.0))
+    # Off-policy TIS correction: modified masks drive the loss reduction while
+    # metrics below keep the pre-correction masks (Megatron parity).
+    eff_masks = masks
+    tis_metrics: dict[str, torch.Tensor] = {}
+    if tis_active:
+        if getattr(args, "custom_tis_function_path", None) is not None:
+            tis_func = load_function(args.custom_tis_function_path)
+        else:
+            tis_func = _vanilla_tis_function
+        pg_loss_cat, modified_masks, tis_metrics = tis_func(
+            args,
+            pg_loss=torch.cat(pg_losses, dim=0),
+            train_log_probs=train_side,
+            rollout_log_probs=rollout_side,
+            loss_masks=masks,
+            total_lengths=[int(total_lengths[i]) for i in microbatch],
+            response_lengths=response_sizes,
+        )
+        if not isinstance(modified_masks, list) or len(modified_masks) != len(masks):
+            raise ValueError("the TIS function must return one modified mask per microbatch sample")
+        if pg_loss_cat.numel() != sum(response_sizes):
+            raise ValueError(
+                f"the TIS function returned {pg_loss_cat.numel()} loss values for {sum(response_sizes)} response tokens"
+            )
+        pg_losses = list(pg_loss_cat.split(response_sizes))
+        eff_masks = [mask.to(device=masks[0].device, dtype=torch.float32) for mask in modified_masks]
 
-    from relax.algorithms import get_algorithm
+    def reduce_step(values: list[torch.Tensor], reduce_masks: list[torch.Tensor]) -> torch.Tensor:
+        if per_token_loss:
+            return sum((value * mask).sum() for value, mask in zip(values, reduce_masks, strict=True))
+        return sum(
+            (value * mask).sum() / mask.sum().clamp(min=1.0) for value, mask in zip(values, reduce_masks, strict=True)
+        )
 
-    is_token_global = get_algorithm(args.advantage_estimator).advantage_normalization == "token_global"
-    if is_token_global or getattr(args, "calculate_per_token_loss", False):
-        # Weight sample means by supervised tokens so microbatch gradients sum to the global token mean.
-        local_total = step_token_count
-        if local_total is None:
-            local_total = sum(float(torch.as_tensor(mask).sum()) for mask in loss_masks)
-        local_total = float(local_total) if local_total > 0 else 1.0
-        weighted = torch.stack(
-            [
-                pg_loss * float(loss_masks[sample_index].to(torch.float32).sum())
-                for pg_loss, sample_index in zip(pg_losses, microbatch)
-            ]
-        ).sum()
-        loss = weighted / local_total
+    if per_token_loss:
+        if step_token_count is None:
+            raise ValueError(
+                "per-token GRPO loss requires step_token_count: the supervised-token count "
+                "averaged over the data group (Megatron's all-reduced num_tokens)"
+            )
+        step_denominator = float(step_token_count)
     else:
-        sample_count = step_sample_count if step_sample_count is not None else len(tokens)
-        loss = torch.stack(pg_losses).sum() / max(float(sample_count), 1.0)
+        step_denominator = float(step_sample_count if step_sample_count is not None else len(tokens))
 
-    metrics = {
-        "pg_loss": float(loss.detach().item()),
-        "ratio_clipped_frac": ratio_clipped_frac,
-        "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
-    }
-    return loss, metrics
+    loss = reduce_step(pg_losses, eff_masks) / max(step_denominator, 1.0)
+
+    metrics: dict[str, float] = {"pg_loss": float(loss.detach().item())}
+    with torch.no_grad():
+        # pg_clipfrac and the sampled NLL follow the loss-effective masks; the
+        # TIS/mismatch diagnostics keep the original pre-RS masks.
+        metrics["ratio_clipped_frac"] = float(reduce_step(clipped_flags, eff_masks))
+        metrics["sampled_nll"] = float(reduce_step([-logp for logp in new_logps], eff_masks))
+        if tis_active:
+            for metric_key, metric_value in tis_metrics.items():
+                metrics[metric_key] = float(reduce_step(list(metric_value.split(response_sizes)), masks))
+            ois = [(new - old).exp() for new, old in zip(new_logps, old_logps, strict=True)]
+            metrics["ois"] = float(reduce_step(ois, masks))
+        if rollout_side:
+            logprob_diff = [(train - rollout).abs() for train, rollout in zip(train_side, rollout_side, strict=True)]
+            prob_diff = [
+                (train.exp() - rollout.exp()).abs() for train, rollout in zip(train_side, rollout_side, strict=True)
+            ]
+            metrics["train_rollout_logprob_abs_diff"] = float(reduce_step(logprob_diff, masks))
+            metrics["train_rollout_prob_abs_diff"] = float(reduce_step(prob_diff, masks))
+
+    metric_scale = 1.0 / max(step_denominator, 1.0)
+    return loss, metrics, metric_scale
 
 
 def _supervised_mask(loss_mask: torch.Tensor, total_length: int, device: torch.device) -> torch.Tensor:
