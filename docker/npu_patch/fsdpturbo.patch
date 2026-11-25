@@ -351,7 +351,7 @@ index 5d34e59..85d3bf8 100644
 +            [layer_cls(layer_config, 0, is_mtp=True)] if config.mtp_num_layers > 0 else []
 +        )
 +        self.pre_fc_norm_embedding = norm_cls(hidden_size, eps=config.rms_norm_eps)
-+        self.pre_fc_norm_hidden = norm_cls(hidden_size * hc_count, eps=config.rms_norm_eps)
++        self.pre_fc_norm_hidden = norm_cls(hidden_size * hc_count, eps=config.rms_norm_eps, group_size=hidden_size)
 +        self.fc_embedding = nn.Linear(hidden_size, hidden_size, bias=False)
 +        self.fc_hidden = nn.Linear(hidden_size, hidden_size, bias=False)
 +        if hc_count > 1:
