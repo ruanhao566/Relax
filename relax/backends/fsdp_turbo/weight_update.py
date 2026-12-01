@@ -101,6 +101,25 @@ def _iter_weight_chunks(
             continue
         tensor = param.detach()
         if isinstance(tensor, DTensor):
+            local = tensor.to_local()
+            if local.device != device:
+                cast = (
+                    target_dtype is not None
+                    and local.is_floating_point()
+                    and local.dtype != target_dtype
+                )
+                local = local.to(
+                    device=device,
+                    dtype=(target_dtype if cast else local.dtype),
+                ).contiguous()
+                tensor = DTensor.from_local(
+                    local,
+                    tensor.device_mesh,
+                    tensor.placements,
+                    shape=tensor.shape,
+                    stride=tensor.stride(),
+                    run_check=False,
+                )
             tensor = tensor.full_tensor()
         if tensor.device != device:
             tensor = tensor.to(device)
@@ -123,11 +142,17 @@ def _iter_ple_weight_chunks(
     buffer_size_bytes: int,
     device: torch.device,
     num_shards: int,
-    group_rank: int,
     sync_width: int,
     initialized: bool,
 ):
-    """Stream complete HF shard sets independently to every rollout engine."""
+    """Stream the HF PLE shards; every rank sends the same shard batches.
+
+    The gathered payload list is indexed by deployment ``tp_rank`` on the
+    engine side, so a complementary per-rank split leaves TP rank i with
+    shards whose rows fall outside i's vocabulary range. Identical batches on
+    every rank guarantee each TP rank sees every shard and can absorb its own
+    row range in ``copy_ple_rows_to_tp_embedding``.
+    """
     for raw_name, param in named_params_getter():
         name = _strip_turbo_param_prefix(raw_name)
         if not name.endswith(_PLE_TABLE_SUFFIX):
@@ -146,15 +171,44 @@ def _iter_ple_weight_chunks(
                 f"PLE HF shard requires {shard_bytes} bytes, exceeding update_weight_buffer_size={buffer_size_bytes}"
             )
         table = param.detach()
-        for first_shard in range(0, num_shards, sync_width):
-            shard = first_shard + group_rank
+        batch: list[tuple[str, torch.Tensor]] = []
+        batch_bytes = 0
+        for shard in range(num_shards):
             start = shard * shard_rows
-            if group_rank < 0 or group_rank >= sync_width or shard >= num_shards or start >= rows:
-                yield []
-                continue
+            if start >= rows:
+                break
             end = min(start + shard_rows, rows)
-            shard_name = f"{name.removesuffix('.weight')}.shard_{shard}.weight"
-            yield [(shard_name, table[start:end].to(device).contiguous())]
+            tensor = table[start:end].to(device).contiguous()
+            item_bytes = tensor.numel() * tensor.element_size()
+            if batch and (len(batch) >= sync_width or batch_bytes + item_bytes > buffer_size_bytes):
+                yield batch
+                batch = []
+                batch_bytes = 0
+            batch.append((f"{name.removesuffix('.weight')}.shard_{shard}.weight", tensor))
+            batch_bytes += item_bytes
+        if batch:
+            yield batch
+
+
+def _iter_ple_scale_chunks(
+    named_params_getter: Callable[[], Iterable[tuple[str, torch.Tensor]]],
+    device: torch.device,
+    dtype: torch.dtype,
+):
+    """Re-assert the PLE identity scale after every engine resume.
+
+    ``weight_scale`` is an inference-side buffer, not a training parameter, so
+    the ordinary weight sync never carries it. ``release_memory_occupation``
+    drops the engine's weights region (including this buffer) and
+    ``resume_memory_occupation`` cannot restore it without CPU backup. The
+    bf16 PLE table has an identity scale, so re-send it with every update.
+    """
+    for raw_name, _ in named_params_getter():
+        name = _strip_turbo_param_prefix(raw_name)
+        if not name.endswith(_PLE_TABLE_SUFFIX):
+            continue
+        scale_name = name.removesuffix('.weight') + '.weight_scale'
+        yield [(scale_name, torch.ones(1, dtype=dtype, device=device))]
 
 
 class FSDPTurboUpdateWeight:
@@ -270,17 +324,20 @@ class FSDPTurboUpdateWeight:
         hf_config = getattr(getattr(self.model, "model", self.model), "config", None)
         text_config = getattr(hf_config, "text_config", hf_config)
         num_ple_shards = int(getattr(text_config, "split_ngram_parts", getattr(hf_config, "split_ngram_parts", 512)))
-        group_rank = dist.get_rank(self._ipc_gather_group) if self._ipc_gather_group is not None else -1
         chunks = chain(
             _iter_weight_chunks(
                 lambda: self.model.named_parameters(), buffer_size_bytes, device, _sglang_param_dtype(self.args)
+            ),
+            _iter_ple_scale_chunks(
+                lambda: self.model.named_parameters(),
+                device,
+                torch.bfloat16,
             ),
             _iter_ple_weight_chunks(
                 lambda: self.model.named_parameters(),
                 buffer_size_bytes,
                 device,
                 num_ple_shards,
-                group_rank,
                 self._ple_sync_width,
                 self._ple_tables_initialized,
             ),
